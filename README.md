@@ -5,7 +5,7 @@ complicated *and* untested, and therefore the code most likely to break when
 someone touches it.
 
 ```console
-$ crap src/
+$ crap src/ --format text
   182.0  cc  13  cov     ?  src/main.rs:126  run
   156.0  cc  12  cov     ?  src/score.rs:57  discover
    90.0  cc   9  cov     ?  src/lang.rs:103  from_path (impl Lang)
@@ -169,9 +169,15 @@ did not line up with anything scanned and the empty result means nothing.
 worse", which is the better question once the starting point is not clean:
 
 ```bash
-crap src/ --coverage lcov.info --all > baseline.json     # once, on main
+crap src/ --coverage lcov.info --max-tokens 0 --top 100000 > baseline.json
 crap src/ --coverage lcov.info --baseline baseline.json --fail-on-regression
 ```
+
+Capture the baseline on main with the same threshold and scan scope. Disable
+the token budget and set `--top` high enough to include every offender.
+If `dropped.not_shown` is nonzero, `crap` rejects the baseline (exit 2)
+rather than treating omitted findings as new regressions. `--all` includes
+below-threshold functions but does not remove either limit.
 
 Functions are matched by file, scope and name rather than line, so unrelated
 edits cannot fake a regression. An offender is marked `regressed` when it
@@ -204,9 +210,9 @@ is reached; then a `dropped` block says what was withheld and why:
 `below_threshold` means "re-run with `--all`"; `not_shown` means "raise
 `--top` or `--max-tokens`". A `summary.unparsed` count appears only when
 tree-sitter hit syntax errors, so a file that failed to parse can never be
-mistaken for a file with nothing wrong in it. Tokens are estimated as `chars / 4`. The budget is
-a ceiling, not a hint: at `--max-tokens 4000` a repo with 5,500 functions still
-produces a document under 4,000 tokens. `--max-tokens 0` disables the budget,
+mistaken for a file with nothing wrong in it. Tokens are estimated as `chars / 4`. If the budget is
+too small even for the preamble and dropped counts, the report still includes
+both and returns an empty findings array. `--max-tokens 0` disables the budget,
 leaving `--top` as the only cap; `--format summary` prints the preamble with no
 findings at all.
 
