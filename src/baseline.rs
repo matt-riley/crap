@@ -18,6 +18,8 @@ struct BaselineFinding {
 
 #[derive(Deserialize)]
 struct Document {
+    #[serde(default)]
+    dropped: crate::report::Dropped,
     findings: Vec<BaselineFinding>,
 }
 
@@ -25,6 +27,8 @@ type Key = (String, Option<String>, String);
 
 pub struct Baseline {
     scores: HashMap<Key, f64>,
+    /// The capture excluded functions outside its diff.
+    pub diff_filtered: bool,
 }
 
 impl Baseline {
@@ -33,7 +37,16 @@ impl Baseline {
             .map_err(|e| format!("cannot read baseline {}: {e}", path.display()))?;
         let document: Document = serde_json::from_str(&text)
             .map_err(|e| format!("cannot parse baseline {}: {e}", path.display()))?;
+        let omitted = document.dropped.not_shown;
+        if omitted > 0 {
+            let noun = if omitted == 1 { "finding" } else { "findings" };
+            return Err(format!(
+                "baseline {} omitted {omitted} {noun}; regenerate with --max-tokens 0 and a larger --top",
+                path.display()
+            ));
+        }
         Ok(Self {
+            diff_filtered: document.dropped.unchanged > 0,
             scores: document
                 .findings
                 .into_iter()
@@ -84,6 +97,30 @@ mod tests {
         assert_eq!(baseline.before("src/b.rs", None, "plain"), Some(2.0));
         assert_eq!(baseline.before("src/a.rs", None, "run"), None);
         assert_eq!(baseline.before("src/a.rs", Some("impl A"), "other"), None);
+    }
+
+    #[test]
+    fn only_output_limits_make_a_report_truncated() {
+        let dir = std::env::temp_dir().join("crap-baseline-limits");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write(
+            &dir,
+            r#"{"findings":[],"dropped":{"below_threshold":9,"not_shown":0}}"#,
+        );
+        assert!(Baseline::load(&path).is_ok());
+
+        for (count, expected) in [(1, "1 finding"), (2, "2 findings")] {
+            let report = serde_json::json!({"findings": [], "dropped": {"not_shown": count}});
+            let path = write(&dir, &report.to_string());
+            let error = Baseline::load(&path).err().expect("truncated report");
+            assert_eq!(
+                error,
+                format!(
+                    "baseline {} omitted {expected}; regenerate with --max-tokens 0 and a larger --top",
+                    path.display()
+                )
+            );
+        }
     }
 
     #[test]

@@ -534,6 +534,57 @@ fn text_format_honours_top() {
 /// A baseline turns "is this score high?" into "did this change make it
 /// worse?", which is the gate people want on a branch.
 #[test]
+fn a_partial_diff_baseline_is_valid_only_for_diff_scans() {
+    let dir = scratch("crap-diff-baseline");
+    let path = dir.join("baseline.json");
+    let scan = [
+        "tests/fixtures",
+        "--include-tests",
+        "--no-coverage",
+        "--threshold",
+        "5",
+    ];
+    let diff = ["--diff-file", "tests/fixtures/changed.diff"];
+    let (report, status) = run_cli(&[&scan[..], &diff].concat());
+    assert_eq!(status, 0);
+    let doc: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert!(doc["dropped"]["unchanged"].as_u64().unwrap() > 0);
+    assert_eq!(doc["diff"]["functions"], 2);
+    std::fs::write(&path, report).unwrap();
+
+    let gate = ["--baseline", path.to_str().unwrap(), "--fail-on-regression"];
+    assert_eq!(run_cli(&[&scan[..], &gate, &diff].concat()).1, 0);
+    assert_eq!(run_cli(&[&scan[..], &gate].concat()).1, 2);
+}
+
+#[test]
+fn truncated_baselines_are_input_errors_not_regressions() {
+    let dir = scratch("crap-truncated-baseline");
+    let file = dir.join("code.rs");
+    std::fs::write(&file, "fn a() {}\nfn b() {}\n").unwrap();
+    let baseline = dir.join("baseline.json");
+    let args = [file.to_str().unwrap(), "--no-coverage", "--threshold", "1"];
+    for (top, budget, expected) in [("1", "0", 2), ("2", "1", 2), ("2", "0", 0)] {
+        let (report, status) =
+            run_cli(&[&args[..], &["--top", top, "--max-tokens", budget]].concat());
+        assert_eq!(status, 0);
+        std::fs::write(&baseline, report).unwrap();
+        let (_, status) = run_cli(
+            &[
+                &args[..],
+                &[
+                    "--baseline",
+                    baseline.to_str().unwrap(),
+                    "--fail-on-regression",
+                ],
+            ]
+            .concat(),
+        );
+        assert_eq!(status, expected, "top={top}, budget={budget}");
+    }
+}
+
+#[test]
 fn a_baseline_marks_new_and_worse_offenders_and_can_fail_the_run() {
     let dir = scratch("crap-baseline-fixture");
     std::fs::write(

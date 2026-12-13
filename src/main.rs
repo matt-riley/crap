@@ -158,8 +158,13 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
     let coverage = load_coverage(cli)?;
     let baseline = cli.baseline.as_deref().map(Baseline::load).transpose()?;
     let changed = load_diff(cli)?;
+    if changed.is_none() && baseline.as_ref().is_some_and(|b| b.diff_filtered) {
+        return Err(
+            "a full scan needs a complete baseline; regenerate without --diff or --diff-file"
+                .into(),
+        );
+    }
     let files = collect(cli)?;
-    let scanned = files.len();
 
     let parsed: Vec<Parsed> = files
         .par_iter()
@@ -168,10 +173,10 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
         })
         .collect();
 
-    let mut findings = Vec::new();
+    let mut scored = Vec::new();
     let mut covered_files = 0usize;
     let mut diff_files = 0usize;
-    let mut diff_functions = 0usize;
+    let mut total_functions = 0;
     for file in &parsed {
         let lines = coverage.as_ref().and_then(|c| c.file_lines(&file.path));
         if lines.is_some() {
@@ -182,50 +187,25 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
         if ranges.is_some() {
             diff_files += 1;
         }
+        total_functions += file.funcs.len();
         for func in &file.funcs {
+            if changed.is_some()
+                && !ranges.is_some_and(|r| diff::overlaps(r, func.line, func.end_line))
+            {
+                continue;
+            }
             let cov = lines.and_then(|l| coverage::pct_in(l, func.line, func.end_line));
-            let finding = to_finding(file, func, cov, cli.threshold, baseline.as_ref());
-            let touched = ranges.is_some_and(|r| {
-                let touched = diff::overlaps(r, func.line, func.end_line);
-                diff_functions += usize::from(touched);
-                touched
-            });
-            findings.push((touched, finding));
+            scored.push(to_finding(
+                file,
+                func,
+                cov,
+                cli.threshold,
+                baseline.as_ref(),
+            ));
         }
     }
 
-    // In diff mode the report describes the changed functions; otherwise all of them.
-    let in_diff_mode = changed.is_some();
-    let total_functions = findings.len();
-    let unchanged = if in_diff_mode {
-        total_functions - diff_functions
-    } else {
-        0
-    };
-    let mut scored: Vec<Finding> = findings
-        .into_iter()
-        .filter(|(touched, _)| !in_diff_mode || *touched)
-        .map(|(_, finding)| finding)
-        .collect();
-
-    let unparsed = parsed.iter().filter(|f| f.unparsed).count();
-    let unreadable = parsed.iter().filter(|f| f.unreadable).count();
-    let offenders = scored.iter().filter(|f| f.crap > cli.threshold).count();
-    let regressed = scored.iter().filter(|f| f.regressed).count();
-    let load: f64 = scored
-        .iter()
-        .filter(|f| f.crap > cli.threshold)
-        .map(|f| score::crap_load(f.cc, f.cov, cli.threshold))
-        .sum();
-    let summary = summarize(
-        &scored,
-        scanned,
-        total_functions,
-        cli.threshold,
-        unparsed,
-        unreadable,
-    );
-
+    let summary = summarize(&scored, &parsed, total_functions, cli.threshold);
     scored.sort_by(|a, b| {
         b.crap
             .partial_cmp(&a.crap)
@@ -235,15 +215,13 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
             .then(a.line.cmp(&b.line))
     });
 
-    let (candidates, below_threshold) = if cli.all {
-        (scored.as_slice(), 0)
+    let shown = if cli.all {
+        scored.len()
     } else {
-        let split = scored.partition_point(|f| f.crap > cli.threshold);
-        (&scored[..split], scored.len() - split)
+        summary.offenders
     };
-
     let report = Report {
-        ok: offenders == 0,
+        ok: summary.offenders == 0,
         coverage: coverage.as_ref().map(|c| CovInfo {
             source: c.source.clone(),
             format: c.format,
@@ -253,18 +231,14 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
             source: diff_source(cli),
             files: c.files,
             matched_files: diff_files,
-            functions: diff_functions,
+            functions: scored.len(),
         }),
-        summary: Summary {
-            crap_load: load.ceil() as u32,
-            regressed,
-            ..summary
-        },
-        findings: candidates,
+        summary,
+        findings: &scored[..shown],
         dropped: Dropped {
-            below_threshold,
-            not_shown: 0,
-            unchanged,
+            below_threshold: scored.len() - shown,
+            unchanged: total_functions - scored.len(),
+            ..Dropped::default()
         },
     };
 
@@ -277,7 +251,7 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
         }
     }
 
-    if (cli.fail_above && offenders > 0) || (cli.fail_on_regression && regressed > 0) {
+    if (cli.fail_above && !report.ok) || (cli.fail_on_regression && report.summary.regressed > 0) {
         return Ok(ExitCode::from(1));
     }
     Ok(ExitCode::SUCCESS)
@@ -363,15 +337,12 @@ fn to_finding(
 /// `scored` is the set the report describes — every function normally, only the
 /// changed ones in diff mode. `functions` stays the size of the whole scan so
 /// the summary never quietly changes meaning between modes.
-fn summarize(
-    scored: &[Finding],
-    files: usize,
-    functions: usize,
-    threshold: f64,
-    unparsed: usize,
-    unreadable: usize,
-) -> Summary {
-    let offenders = scored.iter().filter(|f| f.crap > threshold).count();
+fn summarize(scored: &[Finding], parsed: &[Parsed], functions: usize, threshold: f64) -> Summary {
+    let offenders = scored.iter().filter(|f| f.crap > threshold);
+    let load: f64 = offenders
+        .clone()
+        .map(|f| score::crap_load(f.cc, f.cov, threshold))
+        .sum();
     let worst = scored.iter().map(|f| f.crap).fold(0.0, f64::max);
     let mean = if scored.is_empty() {
         0.0
@@ -379,16 +350,16 @@ fn summarize(
         scored.iter().map(|f| f.crap).sum::<f64>() / scored.len() as f64
     };
     Summary {
-        files,
+        files: parsed.len(),
         functions,
-        offenders,
+        offenders: offenders.count(),
         worst: round1(worst),
         mean: round1(mean),
-        crap_load: 0,
+        crap_load: load.ceil() as u32,
         threshold,
-        unreadable,
-        unparsed,
-        regressed: 0,
+        unreadable: parsed.iter().filter(|f| f.unreadable).count(),
+        unparsed: parsed.iter().filter(|f| f.unparsed).count(),
+        regressed: scored.iter().filter(|f| f.regressed).count(),
     }
 }
 
@@ -412,25 +383,21 @@ fn load_diff(cli: &Cli) -> Result<Option<Changed>, String> {
         return Ok(Some(Changed::parse(&text)));
     }
     match &cli.diff {
-        Some(rev) => Changed::from_git(rev, &git_dir(cli)).map(Some),
+        Some(rev) => Changed::from_git(rev, scan_dir(cli)).map(Some),
         None => Ok(None),
     }
 }
 
-/// Run git from the tree being scanned rather than from wherever the process
-/// happens to be, so `crap /some/other/repo --diff main` diffs the right repo.
-fn git_dir(cli: &Cli) -> PathBuf {
+/// Anchor both Git and coverage discovery at the first scan path.
+fn scan_dir(cli: &Cli) -> &Path {
     let first = &cli.paths[0];
-    let dir = if first.is_dir() {
-        first.clone()
-    } else {
-        first.parent().map(Path::to_path_buf).unwrap_or_default()
-    };
-    if dir.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        dir
+    if first.is_dir() {
+        return first;
     }
+    first
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 /// Where to look for an auto-discovered coverage report, most specific first:
@@ -438,30 +405,14 @@ fn git_dir(cli: &Cli) -> PathBuf {
 /// directory. Anchoring on the scanned tree keeps `crap /other/repo` from
 /// reading whatever report happens to sit in the caller's cwd.
 fn discovery_roots(cli: &Cli) -> Vec<PathBuf> {
-    let first = &cli.paths[0];
-    let base = if first.is_dir() {
-        first.clone()
-    } else {
-        first.parent().map(Path::to_path_buf).unwrap_or_default()
-    };
-    let base = if base.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        base
-    };
-
-    let mut roots = vec![base.clone()];
-    if let Some(root) = diff::toplevel(&base) {
-        roots.push(root);
-    }
-    roots.push(PathBuf::from("."));
-    let mut unique = Vec::new();
-    for root in roots {
-        if !unique.contains(&root) {
-            unique.push(root);
+    let base = scan_dir(cli);
+    let mut roots = vec![base.to_owned()];
+    for root in diff::toplevel(base).into_iter().chain([PathBuf::from(".")]) {
+        if !roots.contains(&root) {
+            roots.push(root);
         }
     }
-    unique
+    roots
 }
 
 fn diff_source(cli: &Cli) -> String {
@@ -477,18 +428,13 @@ fn load_coverage(cli: &Cli) -> Result<Option<Coverage>, String> {
     if cli.no_coverage {
         return Ok(None);
     }
-    let paths: Vec<PathBuf> = if cli.coverage.is_empty() {
-        coverage::auto_discover(&discovery_roots(cli))
-            .into_iter()
-            .collect()
-    } else {
-        cli.coverage.clone()
-    };
-    if paths.is_empty() {
-        Ok(None)
-    } else {
-        Coverage::load_all(&paths).map(Some)
+    if !cli.coverage.is_empty() {
+        return Coverage::load_all(&cli.coverage).map(Some);
     }
+    coverage::auto_discover(&discovery_roots(cli))
+        .as_deref()
+        .map(Coverage::load)
+        .transpose()
 }
 
 fn collect(cli: &Cli) -> Result<Vec<File>, String> {
@@ -499,23 +445,18 @@ fn collect(cli: &Cli) -> Result<Vec<File>, String> {
         }
     }
 
-    let empty: &[&str] = &[];
-    let patterns: Vec<&str> = ALWAYS_SKIP
+    let tests: &[&str] = if cli.include_tests { &[] } else { TEST_SKIP };
+    let patterns = ALWAYS_SKIP
         .iter()
+        .chain(tests)
         .copied()
-        .chain(
-            if cli.include_tests { empty } else { TEST_SKIP }
-                .iter()
-                .copied(),
-        )
-        .chain(cli.exclude.iter().map(String::as_str))
-        .collect();
+        .chain(cli.exclude.iter().map(String::as_str));
 
     // Overrides are whitelists unless prefixed with `!`, and a single
     // whitelist turns the whole set into an allow-list, so every pattern here
     // is negated into an ignore rule.
     let mut overrides = OverrideBuilder::new(".");
-    for pattern in &patterns {
+    for pattern in patterns {
         overrides
             .add(&format!("!{pattern}"))
             .map_err(|e| format!("bad exclude pattern {pattern}: {e}"))?;
@@ -548,13 +489,9 @@ fn collect(cli: &Cli) -> Result<Vec<File>, String> {
         };
         files.push(File {
             path: path.to_path_buf(),
-            display: display_path(path),
+            display: crap_cli::normalize_path(&path.to_string_lossy()),
             lang,
         });
     }
     Ok(files)
-}
-
-fn display_path(path: &Path) -> String {
-    crap_cli::normalize_path(path.to_string_lossy().as_ref())
 }

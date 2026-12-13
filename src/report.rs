@@ -77,7 +77,8 @@ pub struct DiffInfo {
     pub functions: usize,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Dropped {
     pub below_threshold: usize,
     pub not_shown: usize,
@@ -103,10 +104,7 @@ impl Report<'_> {
         let mut head = String::from("{\"v\":1,\"ok\":");
         head.push_str(if self.ok { "true" } else { "false" });
         head.push_str(",\"coverage\":");
-        head.push_str(&match &self.coverage {
-            Some(c) => serde_json::to_string(c).expect("coverage serialises"),
-            None => "null".to_string(),
-        });
+        head.push_str(&serde_json::to_string(&self.coverage).expect("coverage serialises"));
         head.push_str(",\"summary\":");
         head.push_str(&serde_json::to_string(&self.summary).expect("summary serialises"));
         if let Some(diff) = &self.diff {
@@ -130,9 +128,8 @@ impl Report<'_> {
         }
 
         let dropped = Dropped {
-            below_threshold: self.dropped.below_threshold,
             not_shown: self.findings.len() - shown,
-            unchanged: self.dropped.unchanged,
+            ..self.dropped
         };
         format!(
             "{head},\"findings\":[{body}],\"dropped\":{}}}",
