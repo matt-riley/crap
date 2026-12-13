@@ -18,6 +18,8 @@ struct BaselineFinding {
 
 #[derive(Deserialize)]
 struct Document {
+    #[serde(default)]
+    dropped: crate::report::Dropped,
     findings: Vec<BaselineFinding>,
 }
 
@@ -33,6 +35,13 @@ impl Baseline {
             .map_err(|e| format!("cannot read baseline {}: {e}", path.display()))?;
         let document: Document = serde_json::from_str(&text)
             .map_err(|e| format!("cannot parse baseline {}: {e}", path.display()))?;
+        if document.dropped.not_shown > 0 {
+            return Err(format!(
+                "baseline {} omitted {} findings; regenerate with --max-tokens 0 and a larger --top",
+                path.display(),
+                document.dropped.not_shown
+            ));
+        }
         Ok(Self {
             scores: document
                 .findings

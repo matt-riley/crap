@@ -77,7 +77,8 @@ pub struct DiffInfo {
     pub functions: usize,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Dropped {
     pub below_threshold: usize,
     pub not_shown: usize,
