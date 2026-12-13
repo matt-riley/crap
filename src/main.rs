@@ -158,6 +158,12 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
     let coverage = load_coverage(cli)?;
     let baseline = cli.baseline.as_deref().map(Baseline::load).transpose()?;
     let changed = load_diff(cli)?;
+    if changed.is_none() && baseline.as_ref().is_some_and(|b| b.diff_filtered) {
+        return Err(
+            "a full scan needs a complete baseline; regenerate without --diff or --diff-file"
+                .into(),
+        );
+    }
     let files = collect(cli)?;
 
     let parsed: Vec<Parsed> = files

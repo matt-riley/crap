@@ -179,6 +179,11 @@ If `dropped.not_shown` is nonzero, `crap` rejects the baseline (exit 2)
 rather than treating omitted findings as new regressions. `--all` includes
 below-threshold functions but does not remove either limit.
 
+For a full scan, capture the baseline without `--diff` or `--diff-file`.
+If the baseline excluded unchanged functions, a full scan rejects it (exit 2).
+Diff scans still accept it, but comparing different diffs can flag functions
+that were absent from the original diff as new.
+
 Functions are matched by file, scope and name rather than line, so unrelated
 edits cannot fake a regression. An offender is marked `regressed` when it
 scored worse than in the baseline or was not there at all; findings carry a
