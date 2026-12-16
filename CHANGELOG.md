@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.7](https://github.com/matt-riley/crap/compare/v0.1.6...v0.1.7) (2026-12-14)
+
+
+### Bug Fixes
+
+* **baseline:** reject truncated reports in Baseline::load ([#31](https://github.com/matt-riley/crap/issues/31)) ([a9e5b22](https://github.com/matt-riley/crap/commit/a9e5b22e7f09cffe1a15e93e5f466bd3790a1bfd))
+
 ## [0.1.6](https://github.com/matt-riley/crap/compare/v0.1.5...v0.1.6) (2026-10-21)
 
 
