@@ -17,7 +17,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}:${{ github.ref }}:linux
       cancel-in-progress: true
-    uses: matt-riley/matt-riley-ci/.github/workflows/ci.yml@4619c6135c37e9dd04e0e000466f4ae037c6d6e8 # v4.3.0
+    uses: matt-riley/matt-riley-ci/.github/workflows/ci.yml@480e0209d39349b304772856be911b9479237c9f # v4.3.0
     with:
       fmt: true
       lint: true
@@ -31,7 +31,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}:${{ github.ref }}:macos
       cancel-in-progress: true
-    uses: matt-riley/matt-riley-ci/.github/workflows/ci.yml@4619c6135c37e9dd04e0e000466f4ae037c6d6e8 # v4.3.0
+    uses: matt-riley/matt-riley-ci/.github/workflows/ci.yml@480e0209d39349b304772856be911b9479237c9f # v4.3.0
     with:
       runner: macos-latest
       test: true
@@ -56,7 +56,7 @@ jobs:
       - name: Install mise
         uses: jdx/mise-action@dad1bfd3df957f44999b559dd69dc1671cb4e9ea
         with:
-          version: 2026.12.5
+          version: 2026.12.7
           add_shims_to_path: false
       - name: Expose installed tool binaries
         shell: bash
