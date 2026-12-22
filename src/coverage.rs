@@ -1,7 +1,9 @@
 //! Coverage ingestion: sniff the format, normalise every source into a list of
-//! `(line, hits)` points, and match them onto source files by path suffix.
+//! measured points, and attribute those points to functions.
 
-use std::collections::{BTreeMap, HashMap};
+use crate::paths::{self, Bases, Scanned};
+use crate::score::{Func, Span};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -29,15 +31,39 @@ pub fn auto_discover(roots: &[PathBuf]) -> Option<PathBuf> {
     })
 }
 
-type Lines = Vec<(u32, u64)>;
-type Files = Vec<(String, Lines)>;
+/// Something a report measured: a line, or for Go a basic block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Point {
+    pub line: u32,
+    /// 0-based byte column, from formats precise enough to give one.
+    pub column: Option<u32>,
+    pub hits: u64,
+    /// How many statements this stands for.
+    pub weight: u32,
+}
+
+/// Keyed by position so repeated measurements of one place add up.
+type Points = BTreeMap<(u32, Option<u32>), (u64, u32)>;
+type Files = Vec<(String, Points)>;
+
+fn add(points: &mut Points, at: (u32, Option<u32>), hits: u64, weight: u32) {
+    let entry = points.entry(at).or_insert((0, weight));
+    entry.0 = entry.0.saturating_add(hits);
+}
+
+/// One report, before its names are matched to anything.
+struct Document {
+    format: &'static str,
+    files: Files,
+    /// Directories the report says its names are relative to.
+    roots: Vec<String>,
+}
 
 pub struct Coverage {
     pub source: String,
     pub format: &'static str,
-    files: Files,
-    /// Trailing path suffixes that identify exactly one coverage file.
-    index: HashMap<String, usize>,
+    entries: Vec<(String, Option<PathBuf>)>,
+    points: Vec<Vec<Point>>,
 }
 
 impl Coverage {
@@ -46,196 +72,185 @@ impl Coverage {
     }
 
     pub fn load_all(paths: &[PathBuf]) -> Result<Self, String> {
-        let mut files = Files::new();
-        let mut format = "lcov";
-        let mut source = String::new();
-
-        for (i, path) in paths.iter().enumerate() {
+        let mut formats = Vec::new();
+        // A file named by two reports describes one file; sum its hits. Which
+        // file a name means depends on where its report is, so two packages'
+        // `src/index.ts` stay apart.
+        let mut merged: BTreeMap<(Option<PathBuf>, String), Points> = BTreeMap::new();
+        for path in paths {
             let text = fs::read_to_string(path)
                 .map_err(|e| format!("cannot read coverage {}: {e}", path.display()))?;
-            let (detected, mut parsed) = parse(&text)
+            let document = parse(&text)
                 .ok_or_else(|| format!("unrecognised coverage format: {}", path.display()))?;
-            let label = display(path);
-            if i == 0 {
-                format = detected;
-                source = label;
-            } else {
-                source = format!("{source}+{label}");
-            }
-            files.append(&mut parsed);
-        }
-
-        // A file named by two reports describes one file; sum its hits rather
-        // than let the ambiguity rule below throw the coverage away.
-        let mut merged: BTreeMap<String, BTreeMap<u32, u64>> = BTreeMap::new();
-        for (name, lines) in files {
-            let entry = merged.entry(crate::normalize_path(&name)).or_default();
-            for (line, hits) in lines {
-                *entry.entry(line).or_insert(0) += hits;
+            formats.push(document.format);
+            let bases = Bases::around(path).with_roots(&document.roots);
+            for (name, points) in document.files {
+                let name = crate::normalize_path(&name);
+                let key = match bases.resolve(&name) {
+                    Some(real) => (Some(real), String::new()),
+                    None => (None, name),
+                };
+                let entry = merged.entry(key).or_default();
+                for (at, (hits, weight)) in points {
+                    add(entry, at, hits, weight);
+                }
             }
         }
-        let files: Files = merged
-            .into_iter()
-            .map(|(name, lines)| (name, lines.into_iter().collect()))
-            .collect();
 
-        let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
-        for (i, (name, _)) in files.iter().enumerate() {
-            for key in key_variants(name) {
-                by_key.entry(key).or_default().push(i);
-            }
+        let labels: Vec<String> = paths.iter().map(|path| display(path)).collect();
+        let mut coverage = Coverage {
+            source: labels.join("+"),
+            format: formats.first().copied().unwrap_or("lcov"),
+            entries: Vec::new(),
+            points: Vec::new(),
+        };
+        for ((real, name), points) in merged {
+            coverage.entries.push((name, real));
+            coverage.points.push(
+                points
+                    .into_iter()
+                    .map(|((line, column), (hits, weight))| Point {
+                        line,
+                        column,
+                        hits,
+                        weight,
+                    })
+                    .collect(),
+            );
         }
-        // A suffix claimed by more than one coverage file (usually a bare
-        // filename like `lib.rs`) is ambiguous and must not be guessed at.
-        let index = by_key
-            .into_iter()
-            .filter(|(_, owners)| owners.len() == 1)
-            .map(|(key, owners)| (key, owners[0]))
-            .collect();
-
-        Ok(Coverage {
-            source,
-            format,
-            files,
-            index,
-        })
+        Ok(coverage)
     }
 
-    /// Longest suffix first, so `src/a/mod.rs` prefers `src/a/mod.rs` over
-    /// `mod.rs`.
-    pub fn file_lines(&self, path: &str) -> Option<&Lines> {
-        key_variants(path)
-            .iter()
-            .find_map(|k| self.index.get(k))
-            .map(|i| &self.files[*i].1)
-    }
-
-    /// Percentage of instrumented lines covered in `[start, end]`.
-    /// `None` means the report says nothing about this code.
-    pub fn pct(&self, path: &str, start: u32, end: u32) -> Option<f64> {
-        self.file_lines(path)
-            .and_then(|lines| pct_in(lines, start, end))
+    /// What was measured in each scanned file; `None` where the report says
+    /// nothing about it.
+    pub fn assign(&self, files: &[Scanned]) -> Vec<Option<&[Point]>> {
+        paths::assign(&self.entries, files)
+            .into_iter()
+            .map(|entry| entry.map(|i| self.points[i].as_slice()))
+            .collect()
     }
 }
 
-pub fn pct_in(lines: &Lines, start: u32, end: u32) -> Option<f64> {
-    let mut total = 0u32;
-    let mut covered = 0u32;
-    for (line, hits) in lines {
-        if *line >= start && *line <= end {
-            total += 1;
-            if *hits > 0 {
-                covered += 1;
-            }
-        }
-    }
-    (total > 0).then(|| f64::from(covered) / f64::from(total) * 100.0)
+/// Percentage of `func`'s own code that ran, leaving out the functions defined
+/// inside it. `None` means the report says nothing about this code.
+pub fn of_function(points: &[Point], func: &Func) -> Option<f64> {
+    let outside_nested = |p: &&Point| !func.nested.iter().any(|nested| contains(nested, p));
+    let candidates = || points.iter().filter(outside_nested);
+    let own = percentage(candidates().filter(|p| contains(&func.span, p)));
+    // A function that shares all its lines (`xs.map(|x| x + 1)`) has only those
+    // to go on.
+    own.or_else(|| {
+        let (start, end) = (func.span.start.0, func.span.end.0);
+        percentage(candidates().filter(|p| (start..=end).contains(&p.line)))
+    })
 }
 
-/// `a/b/c.rs` -> `["a/b/c.rs", "b/c.rs", "c.rs"]`
-fn key_variants(path: &str) -> Vec<String> {
-    let normalised = crate::normalize_path(path);
-    let parts: Vec<&str> = normalised
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    (1..=parts.len())
-        .rev()
-        .map(|n| parts[parts.len() - n..].join("/"))
-        .collect()
+fn contains(span: &Span, point: &Point) -> bool {
+    match point.column {
+        Some(column) => {
+            let at = (point.line, column);
+            span.start < at && at < span.end
+        }
+        None => (span.own.0..=span.own.1).contains(&point.line),
+    }
+}
+
+fn percentage<'a>(points: impl Iterator<Item = &'a Point>) -> Option<f64> {
+    let (mut total, mut covered) = (0u64, 0u64);
+    for point in points {
+        let weight = u64::from(point.weight);
+        total += weight;
+        covered += if point.hits > 0 { weight } else { 0 };
+    }
+    (total > 0).then(|| covered as f64 / total as f64 * 100.0)
 }
 
 fn display(path: &Path) -> String {
     crate::normalize_path(path.to_string_lossy().as_ref())
 }
 
-fn parse(text: &str) -> Option<(&'static str, Files)> {
-    let head = text.trim_start();
+fn parse(text: &str) -> Option<Document> {
+    let document = |format, files| Document {
+        format,
+        files,
+        roots: Vec::new(),
+    };
+    let text = text.trim_start_matches('\u{feff}').trim_start();
     if text
         .lines()
         .any(|l| l.starts_with("SF:") || l.starts_with("TN:"))
     {
-        return Some(("lcov", parse_lcov(text)));
+        return Some(document("lcov", parse_lcov(text)));
     }
-    if head.starts_with("mode: ") {
-        return Some(("go coverprofile", parse_go(text)));
+    if text.starts_with("mode: ") {
+        return Some(document("go coverprofile", parse_go(text)));
     }
-    if head.starts_with('{') {
-        return parse_istanbul(text).map(|f| ("istanbul", f));
+    if text.starts_with('{') {
+        return parse_istanbul(text).map(|files| document("istanbul", files));
     }
-    if head.starts_with("<?xml") || head.starts_with("<coverage") {
-        return Some(("cobertura", parse_cobertura(text)));
+    // Clover and JaCoCo are XML too. Reading them as Cobertura would find
+    // nothing and look like an untested codebase.
+    if text.starts_with('<') && text.contains("<coverage") && text.contains("<packages") {
+        return Some(Document {
+            roots: cobertura_sources(text),
+            ..document("cobertura", parse_cobertura(text))
+        });
     }
     None
 }
 
 fn parse_lcov(text: &str) -> Files {
     let mut out = Files::new();
-    let mut current: Option<(String, BTreeMap<u32, u64>)> = None;
 
     for line in text.lines() {
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix("SF:") {
-            current = Some((rest.trim().to_string(), BTreeMap::new()));
-        } else if let Some(rest) = line.strip_prefix("DA:") {
-            if let Some((_, map)) = current.as_mut() {
-                let mut fields = rest.split(',');
-                if let (Some(line), Some(hits)) = (fields.next(), fields.next())
-                    && let (Ok(line), Ok(hits)) =
-                        (line.trim().parse::<u32>(), hits.trim().parse::<u64>())
-                {
-                    *map.entry(line).or_insert(0) += hits;
-                }
-            }
-        } else if line.starts_with("end_of_record")
-            && let Some(entry) = current.take()
+        if let Some(name) = line.strip_prefix("SF:") {
+            out.push((name.trim().to_string(), Points::new()));
+        } else if let Some(rest) = line.strip_prefix("DA:")
+            && let Some((_, points)) = out.last_mut()
         {
-            out.push(finish(entry));
+            let mut fields = rest.split(',').map(str::trim);
+            if let (Some(line), Some(hits)) = (fields.next(), fields.next())
+                && let (Ok(line), Ok(hits)) = (line.parse(), hits.parse())
+            {
+                add(points, (line, None), hits, 1);
+            }
         }
-    }
-    if let Some(entry) = current.take() {
-        out.push(finish(entry));
     }
     out
 }
 
-/// `path/to/file.go:12.5,14.2 2 1` — one entry per basic block; the block's
-/// first line stands in for the block.
+/// `path/to/file.go:12.5,14.2 2 1` — one entry per basic block: where it
+/// starts and ends, how many statements it holds, and how often it ran.
+/// Weighting by statements gives the percentage `go tool cover` reports, and
+/// keeping the column keeps `if x {` apart from the block it opens.
 fn parse_go(text: &str) -> Files {
-    let mut by_file: BTreeMap<String, BTreeMap<u32, u64>> = BTreeMap::new();
-
+    let mut by_file: BTreeMap<String, Points> = BTreeMap::new();
     for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with("mode:") {
-            continue;
+        if let Some((path, at, statements, hits)) = go_block(line.trim())
+            && statements > 0
+        {
+            let points = by_file.entry(path.to_string()).or_default();
+            add(points, at, hits, statements);
         }
-        let Some((path, rest)) = line.rsplit_once(':') else {
-            continue;
-        };
-        let mut fields = rest.split_whitespace();
-        let (Some(coords), Some(count)) = (fields.next(), fields.nth(1)) else {
-            continue;
-        };
-        let Some((start, _)) = coords.split_once(',') else {
-            continue;
-        };
-        let Some((start_line, _)) = start.split_once('.') else {
-            continue;
-        };
-        let (Ok(start_line), Ok(count)) = (start_line.parse::<u32>(), count.parse::<u64>()) else {
-            continue;
-        };
-        *by_file
-            .entry(path.to_string())
-            .or_default()
-            .entry(start_line)
-            .or_insert(0) += count;
     }
+    by_file.into_iter().collect()
+}
 
-    by_file
-        .into_iter()
-        .map(|(p, m)| (p, m.into_iter().collect()))
-        .collect()
+type GoBlock<'a> = (&'a str, (u32, Option<u32>), u32, u64);
+
+fn go_block(line: &str) -> Option<GoBlock<'_>> {
+    let (path, rest) = line.rsplit_once(':')?;
+    let mut fields = rest.split_whitespace();
+    let (start, _) = fields.next()?.split_once(',')?;
+    let (line, column) = start.split_once('.')?;
+    let column: u32 = column.parse().ok()?;
+    Some((
+        path,
+        (line.parse().ok()?, Some(column.saturating_sub(1))),
+        fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
+    ))
 }
 
 fn parse_istanbul(text: &str) -> Option<Files> {
@@ -246,7 +261,7 @@ fn parse_istanbul(text: &str) -> Option<Files> {
     for (path, entry) in object {
         let statements = entry.get("statementMap").and_then(|v| v.as_object())?;
         let counts = entry.get("s").and_then(|v| v.as_object());
-        let mut map = BTreeMap::new();
+        let mut points = Points::new();
         for (id, statement) in statements {
             let Some(line) = statement.pointer("/start/line").and_then(|v| v.as_u64()) else {
                 continue;
@@ -255,49 +270,47 @@ fn parse_istanbul(text: &str) -> Option<Files> {
                 .and_then(|c| c.get(id))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            *map.entry(line as u32).or_insert(0) += hits;
+            add(&mut points, (line as u32, None), hits, 1);
         }
-        if !map.is_empty() {
-            out.push((path.clone(), map.into_iter().collect()));
+        if !points.is_empty() {
+            out.push((path.clone(), points));
         }
     }
 
     (!out.is_empty()).then_some(out)
 }
 
+/// `<source>/abs/project/src</source>`: what the filenames are relative to.
+fn cobertura_sources(text: &str) -> Vec<String> {
+    text.split("<source>")
+        .skip(1)
+        .filter_map(|rest| rest.split("</source>").next())
+        .map(|source| source.trim().to_string())
+        .collect()
+}
+
 fn parse_cobertura(text: &str) -> Files {
     let mut out = Files::new();
-    let mut pos = 0;
-
-    while let Some(offset) = text[pos..].find("<class") {
-        let start = pos + offset;
-        let end = text[start..]
-            .find("</class>")
-            .map_or(text.len(), |e| start + e);
-        let chunk = &text[start..end];
-
-        if let Some(filename) = attr(chunk, "filename=\"") {
-            let mut map = BTreeMap::new();
-            let mut cursor = 0;
-            while let Some(offset) = chunk[cursor..].find("<line ") {
-                cursor += offset + "<line ".len();
-                let tag_end = chunk[cursor..]
-                    .find('>')
-                    .map_or(chunk.len(), |e| cursor + e);
-                let tag = &chunk[cursor..tag_end];
-                if let (Some(line), Some(hits)) =
-                    (attr_u32(tag, "number=\""), attr_u64(tag, "hits=\""))
-                {
-                    *map.entry(line).or_insert(0) += hits;
-                }
-            }
-            if !map.is_empty() {
-                out.push((filename, map.into_iter().collect()));
+    // Trailing space: `<class name=…>`, not the `<classes>` around them.
+    for chunk in text.split("<class ").skip(1) {
+        let chunk = chunk.split("</class>").next().unwrap_or(chunk);
+        let Some(filename) = attr(chunk, "filename=\"") else {
+            continue;
+        };
+        let mut points = Points::new();
+        for tag in chunk.split("<line ").skip(1) {
+            let tag = tag.split('>').next().unwrap_or(tag);
+            if let (Some(line), Some(hits)) = (
+                attr(tag, "number=\"").and_then(|v| v.parse().ok()),
+                attr(tag, "hits=\"").and_then(|v| v.parse().ok()),
+            ) {
+                add(&mut points, (line, None), hits, 1);
             }
         }
-        pos = end;
+        if !points.is_empty() {
+            out.push((filename, points));
+        }
     }
-
     out
 }
 
@@ -307,30 +320,25 @@ fn attr(text: &str, prefix: &str) -> Option<String> {
     Some(text[start..end].to_string())
 }
 
-fn attr_u32(text: &str, prefix: &str) -> Option<u32> {
-    attr(text, prefix)?.parse().ok()
-}
-
-fn attr_u64(text: &str, prefix: &str) -> Option<u64> {
-    attr(text, prefix)?.parse().ok()
-}
-
-fn finish((path, map): (String, BTreeMap<u32, u64>)) -> (String, Lines) {
-    (path, map.into_iter().collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every format describes the same fictional file: lines 2,3,4 covered,
-    /// lines 6,7 not.
-    const EXPECTED: f64 = 3.0 / 5.0 * 100.0;
 
     fn fixture(name: &str) -> Coverage {
         Coverage::load(Path::new(&format!("tests/fixtures/{name}"))).unwrap()
     }
 
+    /// Coverage of lines 1-10 of a file at `path`, when the report has it.
+    fn pct(coverage: &Coverage, path: &str) -> Option<f64> {
+        let file = Scanned {
+            real: Path::new("/elsewhere").join(path),
+            name: path.to_string(),
+        };
+        percentage(coverage.assign(&[file])[0]?.iter().filter(|p| p.line <= 10))
+    }
+
+    /// Every format describes the same fictional file: lines 2,3,4 covered,
+    /// lines 6,7 not.
     #[test]
     fn every_format_agrees() {
         for name in [
@@ -339,72 +347,77 @@ mod tests {
             "cobertura.xml",
             "coverage-final.json",
         ] {
-            let cov = fixture(name);
-            let got = cov.pct("src/sample.rs", 1, 10).unwrap_or_else(|| {
-                panic!("{name} matched no lines; index keys: {:?}", cov.index.len())
-            });
-            assert!((got - EXPECTED).abs() < 1e-9, "{name} gave {got}");
+            assert_eq!(pct(&fixture(name), "src/sample.rs"), Some(60.0), "{name}");
         }
     }
 
     #[test]
     fn suffix_matching_handles_monorepo_prefixes() {
-        let got = fixture("lcov-prefixed.info")
-            .pct("src/sample.rs", 1, 10)
-            .unwrap();
-        assert!((got - EXPECTED).abs() < 1e-9);
+        let coverage = fixture("lcov-prefixed.info");
+        assert_eq!(pct(&coverage, "src/sample.rs"), Some(60.0));
     }
 
     #[test]
     fn ambiguous_suffixes_are_not_guessed() {
-        let cov = fixture("lcov-ambiguous.info");
-        assert!(cov.file_lines("src/sample.rs").is_none());
-        assert!(cov.file_lines("a/sample.rs").is_some());
+        let coverage = fixture("lcov-ambiguous.info");
+        assert_eq!(pct(&coverage, "sample.rs"), None);
+        assert!(pct(&coverage, "a/sample.rs").is_some());
     }
 
     /// The flag is repeatable so a unit and an integration report can be
-    /// merged, and both name the same sources. That must merge, not vanish.
+    /// merged, and both name the same sources. That must merge, not vanish,
+    /// including when the two are in different formats.
     #[test]
     fn the_same_file_in_two_reports_merges() {
-        let paths = [
-            PathBuf::from("tests/fixtures/lcov.info"),
-            PathBuf::from("tests/fixtures/lcov.info"),
-        ];
-        let got = Coverage::load_all(&paths)
-            .unwrap()
-            .pct("src/sample.rs", 1, 10)
-            .unwrap();
-        assert!((got - EXPECTED).abs() < 1e-9);
-    }
-
-    /// Different formats naming the same file merge too, so the obvious
-    /// invocation is not a silent black hole.
-    #[test]
-    fn reports_in_different_formats_merge() {
-        let paths = [
-            PathBuf::from("tests/fixtures/lcov.info"),
-            PathBuf::from("tests/fixtures/cobertura.xml"),
-        ];
-        let cov = Coverage::load_all(&paths).unwrap();
-        assert_eq!(cov.format, "lcov");
-        let got = cov.pct("src/sample.rs", 1, 10).unwrap();
-        assert!((got - EXPECTED).abs() < 1e-9);
+        for second in ["lcov.info", "cobertura.xml"] {
+            let paths = ["lcov.info", second].map(|n| Path::new("tests/fixtures").join(n));
+            let coverage = Coverage::load_all(&paths).unwrap();
+            assert_eq!(coverage.format, "lcov");
+            assert_eq!(pct(&coverage, "src/sample.rs"), Some(60.0), "{second}");
+        }
     }
 
     #[test]
-    fn nothing_reported_is_not_the_same_as_zero_percent() {
-        assert_eq!(fixture("lcov.info").pct("src/sample.rs", 100, 200), None);
+    fn a_byte_order_mark_hides_nothing() {
+        for text in [
+            "SF:a\nDA:1,1\n",
+            "mode: set\na:1.1,2.1 1 1\n",
+            r#"{"a":{"statementMap":{"0":{"start":{"line":1}}},"s":{"0":1}}}"#,
+            r#"<coverage><packages><class filename="a"><line number="1" hits="1"/></class></packages></coverage>"#,
+        ] {
+            let document = parse(&format!("\u{feff}{text}")).expect(text);
+            assert_eq!(document.files.len(), 1, "{text}");
+            assert_eq!(document.files[0].0, "a", "{text}");
+        }
     }
 
     #[test]
-    fn path_keys_are_longest_first() {
+    fn hit_counts_saturate_rather_than_overflow() {
+        let max = u64::MAX;
+        let files = parse_lcov(&format!("SF:a\nDA:1,{max}\nDA:1,{max}\n"));
+        assert_eq!(files[0].1[&(1, None)].0, max);
+    }
+
+    #[test]
+    fn go_blocks_carry_position_and_statement_count() {
         assert_eq!(
-            key_variants("src/a/b.ts"),
-            vec![
-                "src/a/b.ts".to_string(),
-                "a/b.ts".to_string(),
-                "b.ts".to_string()
-            ]
+            go_block("ex.com/a/b.go:12.5,14.2 3 7"),
+            Some(("ex.com/a/b.go", (12, Some(4)), 3, 7))
         );
+        assert_eq!(go_block("mode: set"), None);
+        assert_eq!(go_block("b.go:12.5,14.2 3"), None);
+    }
+
+    #[test]
+    fn xml_that_is_not_cobertura_is_not_recognised() {
+        let clover = "<?xml version=\"1.0\"?><coverage generated=\"1\"><project/></coverage>";
+        assert!(parse(clover).is_none());
+        assert!(parse("<?xml version=\"1.0\"?><report name=\"jacoco\"/>").is_none());
+    }
+
+    #[test]
+    fn cobertura_sources_are_read() {
+        let text = "<coverage><sources><source>/a/src</source><source> /b </source></sources><packages/></coverage>";
+        assert_eq!(parse(text).unwrap().roots, ["/a/src", "/b"]);
     }
 }
