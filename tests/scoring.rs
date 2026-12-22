@@ -1037,3 +1037,88 @@ fn a_patch_is_read_relative_to_the_scanned_tree_before_the_cwd() {
     assert_eq!(got["diff"]["matched_files"], 1, "{got}");
     field(&got, "there", "cc");
 }
+
+/// Removing a check changes a function as surely as adding one.
+#[test]
+fn deleting_from_a_function_flags_it() {
+    let dir = tree(
+        "crap-deletion",
+        &[
+            (
+                "a.rs",
+                "fn cut() {\n    go();\n}\n\nfn same() {\n    go();\n}\n",
+            ),
+            (
+                "p.diff",
+                "--- a/a.rs\n+++ b/a.rs\n@@ -2 +1,0 @@\n-    if !ok { return; }\n",
+            ),
+        ],
+    );
+    let got = report(&[&dir, "--diff-file", &format!("{dir}/p.diff")]);
+    assert_eq!(got["diff"]["functions"], 1, "{got}");
+    field(&got, "cut", "cc");
+}
+
+/// Each body is the only statement of a function; the number is 1 + the
+/// branches a human counts in it.
+#[test]
+fn branches_inside_rust_macros_count() {
+    for (body, expected) in [
+        ("assert!(a && b || c, \"why {}\", if a { 1 } else { 2 })", 4),
+        ("println!(\"{:?} && if ||\", x?)", 2),
+        ("vec![match x { 1 => 2, _ => 3 }; 4]", 3),
+        ("outer!(inner!(a && b))", 2),
+        // arms count, their preconditions are guards and do not
+        (
+            "tokio::select! { _ = f() => {} Some(v) = g(), if a && !b => { v? } else => c, }",
+            6,
+        ),
+        ("select! { recv(r) -> m => m, default => 0 }", 3),
+        // not Rust, so counted by token
+        ("matches!(x, Some(n) if n > 0)", 2),
+        (
+            "json!({ \"k\": a && b, \"l\": match x { 1 if a => 2, _ => 3 } })",
+            4,
+        ),
+        ("info!(?a, k = ?b, &&c, \"m\")", 1),
+        ("each!(for<'a> A => impl X for Y)", 1),
+        // generated for elsewhere, or data
+        ("quote! { if a && b { c? } }", 1),
+        (
+            "p.peek(Token![while]) | p.peek(Token![||]) | p.peek(Token![if])",
+            1,
+        ),
+        ("quote_block! { if a && b { c? } }", 1),
+        ("hashmap! { 1 => 2, 3 => 4 }", 1),
+    ] {
+        let dir = tree(
+            "crap-macro-branches",
+            &[("a.rs", &format!("fn f() {{\n    {body}\n}}\n"))],
+        );
+        assert_eq!(field(&report(&[&dir]), "f", "cc"), expected, "{body}");
+    }
+}
+
+/// A closure in a macro is a function like any other: own row, own position,
+/// own coverage.
+#[test]
+fn closures_inside_rust_macros_are_scored_on_their_own() {
+    let source =
+        "fn outer() {\n    assert!(xs.iter().any(|a, b| {\n        a && b\n    }), \"é\");\n}\n";
+    let dir = tree(
+        "crap-macro-closure",
+        &[
+            ("a.rs", source),
+            (
+                "lcov.info",
+                "SF:a.rs\nDA:1,1\nDA:2,1\nDA:3,0\nDA:4,1\nDA:5,1\n",
+            ),
+        ],
+    );
+    let got = report(&[&dir]);
+    assert_eq!(field(&got, "outer", "cc"), 1);
+    assert_eq!(field(&got, "outer", "cov"), 100.0);
+    assert_eq!(field(&got, "<anonymous>", "cc"), 2);
+    assert_eq!(field(&got, "<anonymous>", "line"), 2);
+    assert_eq!(field(&got, "<anonymous>", "cov"), 0.0);
+}

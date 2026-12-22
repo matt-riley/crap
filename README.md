@@ -100,12 +100,15 @@ Complexity is `1 + ` one point per site:
 | Go | `if`, `for`, each `case` and `select` clause, `default`, `&&`, `\|\|` |
 | Lua | `if`, `elseif`, `while`, `repeat`, `for`, `and`, `or` |
 
-Three rules worth knowing:
+Four rules worth knowing:
 
 - **Nested functions are scored separately.** A closure inside a function does
   not inflate its parent's complexity; both get their own row. Coverage works
   the same way: lines inside the closure count for the closure and not for its
   parent.
+- **Rust macro arguments count too.** `assert!(a && b)` has a branch and a
+  closure in it is a function. Each `select!` arm counts like a `match` arm.
+  Code inside `quote!` and its relatives does not: it runs somewhere else.
 - **Defining a function is not covering it.** Loading a module runs the line
   `const f = () => {`, so reports mark it covered whether or not anything calls
   `f`. Lines a function shares with the code around it are left out of its
@@ -153,9 +156,9 @@ Git runs from the scanned tree rather than the process's working directory, so
 `crap /some/other/repo --diff main` diffs the repo you pointed at.
 
 **What counts as changed.** A function is scored when a line *added* by the diff
-falls inside it. Deleted lines have no position in the new file, so removing
-code from inside a function does not by itself flag it — the usual caveat of
-diff-based tooling. Untracked files are included in full, because a new file is
+falls inside it, or when lines were *deleted* from inside it: dropping a guard
+clause changes a function as much as adding one. Deleting a whole function does
+not flag its neighbours. Untracked files are included in full, because a new file is
 the most likely thing to be written during feature work and `git diff` alone
 does not show it. A range (`main...HEAD`) compares two commits, so untracked files
 are left out of it.
@@ -273,8 +276,9 @@ against the path as printed — `crap tests/` finds nothing without
   staying under the threshold trips neither gate.
 - JavaScript is parsed with the TypeScript/TSX grammars rather than a dedicated
   JS grammar. Fine in practice; add `tree-sitter-javascript` if it ever isn't.
-- Rust macro arguments are raw tokens to the parser, so branches and closures
-  inside `tokio::select!`, `assert!` and the like are not counted.
+- Rust macro arguments that are not themselves Rust (`json!`, a `matches!` with a
+  guard) are counted token by token, which finds branches but not closures.
+  Code a macro generates is never seen.
 - Coverage is line-based (Go's is statement-based, and matches `go tool cover
   -func`), so a function with a single untested line inside a covered block
   scores exactly that line as uncovered.
