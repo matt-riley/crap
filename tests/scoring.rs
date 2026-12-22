@@ -996,3 +996,44 @@ fn text_says_what_the_coverage_was_based_on() {
     let (without, _) = run_cli(&[&dir, "--format", "text", "--no-coverage"]);
     assert!(without.contains("no coverage report"), "{without}");
 }
+
+/// `make` shares every line it has with the function it returns, so it falls
+/// back to those shared lines, and still not to the inner function's body.
+#[test]
+fn a_curried_function_is_not_judged_by_the_one_it_returns() {
+    let source =
+        "export const make = () => (x: number) => {\n  if (x > 0) return x;\n  return -x;\n};\n";
+    let dir = tree(
+        "crap-curried",
+        &[
+            ("a.ts", source),
+            ("lcov.info", "SF:a.ts\nDA:1,1\nDA:2,0\nDA:3,0\nDA:4,1\n"),
+        ],
+    );
+    let got = report(&[&dir]);
+    assert_eq!(field(&got, "make", "cov"), 100.0);
+    assert_eq!(field(&got, "<anonymous>", "cov"), 0.0);
+}
+
+/// Outside a repository the scanned tree is the best guess at what a patch is
+/// relative to; the caller's directory may hold a namesake.
+#[test]
+fn a_patch_is_read_relative_to_the_scanned_tree_before_the_cwd() {
+    let patch = "--- a/src/m.rs\n+++ b/src/m.rs\n@@ -0,0 +1 @@\n+fn there() {}\n";
+    let dir = tree(
+        "crap-patch-roots",
+        &[
+            ("here/src/m.rs", "fn here() {}\n"),
+            ("there/src/m.rs", "fn there() {}\n"),
+            ("p.diff", patch),
+        ],
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_crap"))
+        .args(["../there", "--all", "--diff-file", "../p.diff"])
+        .current_dir(format!("{dir}/here"))
+        .output()
+        .unwrap();
+    let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(got["diff"]["matched_files"], 1, "{got}");
+    field(&got, "there", "cc");
+}

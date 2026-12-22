@@ -134,14 +134,14 @@ impl Coverage {
 /// Percentage of `func`'s own code that ran, leaving out the functions defined
 /// inside it. `None` means the report says nothing about this code.
 pub fn of_function(points: &[Point], func: &Func) -> Option<f64> {
-    let own = percentage(points.iter().filter(|p| {
-        contains(&func.span, p) && !func.nested.iter().any(|nested| contains(nested, p))
-    }));
+    let outside_nested = |p: &&Point| !func.nested.iter().any(|nested| contains(nested, p));
+    let candidates = || points.iter().filter(outside_nested);
+    let own = percentage(candidates().filter(|p| contains(&func.span, p)));
     // A function that shares all its lines (`xs.map(|x| x + 1)`) has only those
     // to go on.
     own.or_else(|| {
         let (start, end) = (func.span.start.0, func.span.end.0);
-        percentage(points.iter().filter(|p| (start..=end).contains(&p.line)))
+        percentage(candidates().filter(|p| (start..=end).contains(&p.line)))
     })
 }
 
@@ -175,25 +175,25 @@ fn parse(text: &str) -> Option<Document> {
         files,
         roots: Vec::new(),
     };
-    let head = text.trim_start_matches('\u{feff}').trim_start();
+    let text = text.trim_start_matches('\u{feff}').trim_start();
     if text
         .lines()
         .any(|l| l.starts_with("SF:") || l.starts_with("TN:"))
     {
         return Some(document("lcov", parse_lcov(text)));
     }
-    if head.starts_with("mode: ") {
+    if text.starts_with("mode: ") {
         return Some(document("go coverprofile", parse_go(text)));
     }
-    if head.starts_with('{') {
-        return parse_istanbul(head).map(|files| document("istanbul", files));
+    if text.starts_with('{') {
+        return parse_istanbul(text).map(|files| document("istanbul", files));
     }
     // Clover and JaCoCo are XML too. Reading them as Cobertura would find
     // nothing and look like an untested codebase.
-    if head.starts_with('<') && head.contains("<coverage") && head.contains("<packages") {
+    if text.starts_with('<') && text.contains("<coverage") && text.contains("<packages") {
         return Some(Document {
-            roots: cobertura_sources(head),
-            ..document("cobertura", parse_cobertura(head))
+            roots: cobertura_sources(text),
+            ..document("cobertura", parse_cobertura(text))
         });
     }
     None
@@ -374,6 +374,20 @@ mod tests {
             let coverage = Coverage::load_all(&paths).unwrap();
             assert_eq!(coverage.format, "lcov");
             assert_eq!(pct(&coverage, "src/sample.rs"), Some(60.0), "{second}");
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_hides_nothing() {
+        for text in [
+            "SF:a\nDA:1,1\n",
+            "mode: set\na:1.1,2.1 1 1\n",
+            r#"{"a":{"statementMap":{"0":{"start":{"line":1}}},"s":{"0":1}}}"#,
+            r#"<coverage><packages><class filename="a"><line number="1" hits="1"/></class></packages></coverage>"#,
+        ] {
+            let document = parse(&format!("\u{feff}{text}")).expect(text);
+            assert_eq!(document.files.len(), 1, "{text}");
+            assert_eq!(document.files[0].0, "a", "{text}");
         }
     }
 

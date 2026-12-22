@@ -426,7 +426,7 @@ fn load_diff(cli: &Cli, repo: Option<&Path>) -> Result<Option<Changed>, String> 
             std::fs::read_to_string(path)
                 .map_err(|e| format!("cannot read diff {}: {e}", path.display()))?
         };
-        let roots = repo.into_iter().chain([Path::new(".")]);
+        let roots = repo.into_iter().chain([scan_dir(cli), Path::new(".")]);
         let roots = roots.map(Path::to_path_buf).collect();
         return Ok(Some(Changed::parse(&text).relative_to(roots)));
     }
