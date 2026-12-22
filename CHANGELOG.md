@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.8](https://github.com/matt-riley/crap/compare/v0.1.7...v0.1.8) (2026-12-22)
+
+
+### Bug Fixes
+
+* attribute coverage, branches and changes to the right functions ([#37](https://github.com/matt-riley/crap/issues/37)) ([6291e0b](https://github.com/matt-riley/crap/commit/6291e0b899692f8e202200873911f8cefd79e113))
+* count branches in Rust macros and flag deletion-only changes ([#39](https://github.com/matt-riley/crap/issues/39)) ([8b7c227](https://github.com/matt-riley/crap/commit/8b7c227fe9bca2f7f2bd48c1a4cf6faf3b06cbd6))
+
 ## [0.1.7](https://github.com/matt-riley/crap/compare/v0.1.6...v0.1.7) (2026-12-14)
 
 
