@@ -17,6 +17,46 @@ pub struct Func {
     pub line: u32,
     pub end_line: u32,
     pub cc: u32,
+    /// Where the function sits, for attributing coverage to it.
+    pub span: Span,
+    /// Functions defined directly inside this one; their lines are theirs.
+    pub nested: Vec<Span>,
+}
+
+/// The extent of a function in the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    /// 1-based line, 0-based byte column.
+    pub start: (u32, u32),
+    pub end: (u32, u32),
+    /// First and last line that belong to this function alone. The line in
+    /// `const f = () => {` runs when `f` is *defined*, and so does its `};`, so
+    /// counting them would credit a function nobody called. Empty (`first > last`) when the
+    /// function shares every line it is on.
+    pub own: (u32, u32),
+}
+
+impl Span {
+    fn of(node: Node, src: &[u8]) -> Self {
+        let (from, to) = (node.start_position(), node.end_position());
+        let start = (from.row as u32 + 1, from.column as u32);
+        let end = (to.row as u32 + 1, to.column as u32);
+        let before = &src[node.start_byte() - from.column..node.start_byte()];
+        let after = src[node.end_byte()..].split(|b| *b == b'\n').next();
+        let shares_first = !before.iter().all(u8::is_ascii_whitespace);
+        let shares_last = !after
+            .unwrap_or_default()
+            .iter()
+            .all(u8::is_ascii_whitespace);
+        Self {
+            start,
+            end,
+            own: (
+                start.0 + u32::from(shares_first),
+                end.0 - u32::from(shares_last),
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -56,10 +96,13 @@ pub fn crap_load(cc: u32, cov: Option<f64>, threshold: f64) -> f64 {
 
 pub fn discover(tree: &Tree, src: &[u8], lang: Lang, options: Options) -> Vec<Func> {
     let spec = lang.spec();
-    let mut out = Vec::new();
-    let mut stack: Vec<(Node, Option<String>)> = vec![(tree.root_node(), None)];
+    let mut out: Vec<Func> = Vec::new();
+    // Each node carries the scope that qualifies its name and the index in
+    // `out` of the function enclosing it.
+    let mut stack: Vec<(Node, Option<String>, Option<usize>)> =
+        vec![(tree.root_node(), None, None)];
 
-    while let Some((node, scope)) = stack.pop() {
+    while let Some((node, scope, mut enclosing)) = stack.pop() {
         if !options.include_tests && lang == Lang::Rust && is_rust_test(node, src) {
             continue;
         }
@@ -77,13 +120,19 @@ pub fn discover(tree: &Tree, src: &[u8], lang: Lang, options: Options) -> Vec<Fu
                 Some(s) => format!("{s}.{name}"),
                 None => name.clone(),
             };
+            let span = Span::of(node, src);
+            if let Some(parent) = enclosing.replace(out.len()) {
+                out[parent].nested.push(span);
+            }
             out.push(Func {
                 name,
                 scope: func_scope,
                 sig: options.snippet.then(|| signature(node, src)),
-                line: node.start_position().row as u32 + 1,
-                end_line: node.end_position().row as u32 + 1,
+                line: span.start.0,
+                end_line: span.end.0,
                 cc: complexity(node, src, spec),
+                span,
+                nested: Vec::new(),
             });
             child_scope = Some(display);
         } else if let Some(s) = scope_name(node, src, lang) {
@@ -91,7 +140,7 @@ pub fn discover(tree: &Tree, src: &[u8], lang: Lang, options: Options) -> Vec<Fu
         }
 
         for child in children_of(node).into_iter().rev() {
-            stack.push((child, child_scope.clone()));
+            stack.push((child, child_scope.clone(), enclosing));
         }
     }
 
@@ -109,18 +158,34 @@ pub fn complexity(node: Node, src: &[u8], spec: &Spec) -> u32 {
         if n.id() != root_id && spec.functions.contains(&n.kind()) {
             continue;
         }
-        if spec.branches.contains(&n.kind()) {
-            cc += 1;
-        } else if is_operator(n.kind())
-            && let Some(op) = n.child_by_field_name("operator")
-            && spec.ops.contains(&op.utf8_text(src).unwrap_or(""))
-        {
-            cc += 1;
-        }
+        cc += decisions(n, src, spec);
         stack.extend(children_of(n));
     }
 
     cc
+}
+
+/// Decision points contributed by this node alone.
+fn decisions(node: Node, src: &[u8], spec: &Spec) -> u32 {
+    let kind = node.kind();
+    if spec.branches.contains(&kind) {
+        return 1;
+    }
+    if is_operator(kind) {
+        let op = node.child_by_field_name("operator");
+        return u32::from(op.is_some_and(|op| spec.ops.contains(&node_text(op, src))));
+    }
+    match kind {
+        // Rust's `if let Some(x) = a && b`: the `&&`s are bare tokens here,
+        // not the binary expressions they are everywhere else.
+        "let_chain" => children_of(node)
+            .iter()
+            .filter(|child| child.kind() == "&&")
+            .count() as u32,
+        // Rust's `let … else { … }`.
+        "let_declaration" => u32::from(node.child_by_field_name("alternative").is_some()),
+        _ => 0,
+    }
 }
 
 /// The declaration's first line, which is almost always the signature.
@@ -185,7 +250,7 @@ fn scope_name(node: Node, src: &[u8], lang: Lang) -> Option<String> {
             _ => None,
         },
         Lang::Ts | Lang::Tsx => match kind {
-            "class_declaration" | "interface_declaration" => text("name"),
+            "class_declaration" | "abstract_class_declaration" | "class" => text("name"),
             _ => None,
         },
         Lang::Go | Lang::Lua => None,
@@ -253,31 +318,100 @@ fn go_receiver(node: Node, src: &[u8]) -> Option<String> {
     Some(t.trim_start_matches('*').to_string()).filter(|s| !s.is_empty())
 }
 
-/// Rust test code: `#[test]`-attributed functions and `#[cfg(test)]` modules.
-/// Attributes are siblings that precede the item.
+/// Rust test code: anything `#[test]`-like or compiled only for tests, whether
+/// an attribute on the item says so or `#![cfg(test)]` at the top of the file.
 fn is_rust_test(node: Node, src: &[u8]) -> bool {
-    let kind = node.kind();
-    if kind != "function_item" && kind != "mod_item" && kind != "closure_expression" {
+    if node.kind() == "source_file" {
+        return children_of(node)
+            .iter()
+            .any(|n| n.kind() == "inner_attribute_item" && marks_test(node_text(*n, src)));
+    }
+    if !matches!(
+        node.kind(),
+        "function_item" | "mod_item" | "impl_item" | "trait_item" | "closure_expression"
+    ) {
         return false;
     }
+    // Attributes are siblings that precede the item.
     let mut sibling = node.prev_sibling();
     while let Some(s) = sibling {
         match s.kind() {
-            "attribute_item" => {
-                // `#[cfg(not(test))]` is the opposite of a test marker — it is
-                // production-only code — so a bare `contains("test")` would
-                // silently hide it.
-                let text = node_text(s, src);
-                if text.contains("test") && !text.contains("not(") {
-                    return true;
-                }
-            }
-            "comment" => {}
+            "attribute_item" if marks_test(node_text(s, src)) => return true,
+            "attribute_item" | "line_comment" | "block_comment" => {}
             _ => break,
         }
         sibling = s.prev_sibling();
     }
     false
+}
+
+/// Whether an attribute makes its item test-only. Only the attribute's own path
+/// and a `cfg` predicate count: `#[cfg(feature = "latest")]` and
+/// `#[doc = "a test"]` mention tests without being one.
+fn marks_test(attribute: &str) -> bool {
+    let body: String = attribute
+        .trim_start_matches(['#', '!', '['])
+        .trim_end_matches(']')
+        .split_whitespace()
+        .collect();
+    let end = body.find(['(', '=']).unwrap_or(body.len());
+    let (path, arguments) = body.split_at(end);
+    if path == "cfg" {
+        let predicate = arguments
+            .strip_prefix('(')
+            .and_then(|a| a.strip_suffix(')'))
+            .unwrap_or_default();
+        return cfg_without_test(predicate) == Some(false);
+    }
+    // `test`, `tokio::test`, `test_case`, `rstest`, `wasm_bindgen_test`
+    let name = path.rsplit("::").next().unwrap_or(path);
+    name == "rstest" || name.split('_').any(|word| word == "test")
+}
+
+/// What a `cfg` predicate evaluates to in a build without `test`; `None` when
+/// that depends on something else. `Some(false)` therefore means test-only,
+/// which `any(test, feature = "x")` and `not(test)` are not.
+fn cfg_without_test(predicate: &str) -> Option<bool> {
+    if predicate == "test" {
+        return Some(false);
+    }
+    let (operator, rest) = predicate.split_once('(')?;
+    let arguments = split_arguments(rest.strip_suffix(')')?);
+    let mut values = arguments.iter().map(|a| cfg_without_test(a));
+    match operator {
+        "not" => values.next()?.map(|value| !value),
+        // Decided by the first argument known to be false (or true, for `any`),
+        // and otherwise only if every argument is known.
+        "all" | "any" => {
+            let decisive = operator == "any";
+            let values: Vec<_> = values.collect();
+            if values.contains(&Some(decisive)) {
+                Some(decisive)
+            } else if values.contains(&None) {
+                None
+            } else {
+                Some(!decisive)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Split on the commas that are outside any parentheses or string.
+fn split_arguments(text: &str) -> Vec<&str> {
+    let mut depth = 0i32;
+    let mut quoted = false;
+    text.split(|c| {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0 && !quoted
+    })
+    .filter(|argument| !argument.is_empty())
+    .collect()
 }
 
 #[cfg(test)]
@@ -312,6 +446,37 @@ mod tests {
         assert_eq!(severity(30.1, 30.0), "warn");
         assert_eq!(severity(60.0, 30.0), "warn");
         assert_eq!(severity(60.1, 30.0), "crit");
+    }
+
+    #[test]
+    fn only_test_attributes_mark_tests() {
+        for attribute in [
+            "#[test]",
+            "#[tokio::test(flavor = \"multi_thread\")]",
+            "#[rstest]",
+            "#[test_case(1, 2)]",
+            "#[wasm_bindgen_test]",
+            "#[cfg(test)]",
+            "#![cfg(test)]",
+            "#[cfg(all(test, not(windows)))]",
+            "#[cfg(all(feature = \"a,b)\", test))]",
+            "#[cfg(any(test, all(unix, test)))]",
+            "#[cfg(not(not(test)))]",
+        ] {
+            assert!(marks_test(attribute), "{attribute}");
+        }
+        for attribute in [
+            "#[cfg(not(test))]",
+            "#[cfg(feature = \"latest\")]",
+            "#[cfg(any(test, feature = \"testing\"))]",
+            "#[cfg(all(unix, not(test)))]",
+            "#[cfg_attr(test, derive(Debug))]",
+            "#[doc = \"a test\"]",
+            "#[deprecated(note = \"use the latest\")]",
+            "#[inline]",
+        ] {
+            assert!(!marks_test(attribute), "{attribute}");
+        }
     }
 
     #[test]

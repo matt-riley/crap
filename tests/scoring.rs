@@ -295,13 +295,17 @@ fn a_bad_coverage_path_is_an_error_not_a_silent_zero() {
     assert_eq!(code, 2);
 }
 
-/// Full chain: parse -> attribute coverage -> score -> JSON. `lcov.info` marks
+/// Full chain: parse -> attribute coverage -> score -> JSON. The report names
+/// `src/sample.rs`, so that is where the file has to be. `lcov.info` marks
 /// lines 2-4 covered and 6-7 not, and `sample.rs` puts `trivial` on line 2, so
 /// it must come out fully covered and score exactly its complexity of 1.
 #[test]
 fn coverage_is_attributed_to_the_right_functions() {
+    let dir = scratch("crap-attribution-fixture");
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::copy("tests/fixtures/sample.rs", dir.join("src/sample.rs")).unwrap();
     let (out, code) = run_cli(&[
-        "tests/fixtures/sample.rs",
+        dir.to_str().unwrap(),
         "--coverage",
         "tests/fixtures/lcov.info",
         "--all",
@@ -722,4 +726,273 @@ fn coverage_is_auto_discovered_in_the_scanned_tree() {
     assert_eq!(code, 0, "{out}");
     let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
     assert_eq!(parsed["coverage"]["files_matched"], 1, "{out}");
+}
+
+/// Write `files` under a scratch directory and return its path.
+fn tree(name: &str, files: &[(&str, &str)]) -> String {
+    let dir = scratch(name);
+    for (path, body) in files {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    dir.to_str().unwrap().to_string()
+}
+
+fn report(args: &[&str]) -> serde_json::Value {
+    let (out, code) = run_cli(&[args, &["--all", "--top", "100", "--max-tokens", "0"]].concat());
+    assert_eq!(code, 0, "{out}");
+    serde_json::from_str(&out).expect("valid JSON")
+}
+
+/// One field of the finding called `name`.
+fn field(report: &serde_json::Value, name: &str, field: &str) -> serde_json::Value {
+    let findings = report["findings"].as_array().unwrap();
+    let mut named = findings.iter().filter(|f| f["name"] == name);
+    let found = named
+        .next()
+        .unwrap_or_else(|| panic!("no {name}: {report}"));
+    assert!(named.next().is_none(), "several {name}: {report}");
+    found[field].clone()
+}
+
+/// The parent ran and the closure inside it never did, so neither may be given
+/// any of the other's coverage.
+#[test]
+fn nested_functions_keep_their_coverage_to_themselves() {
+    let source =
+        "fn outer() {\n    each(|a| {\n        one();\n        two();\n    });\n    three();\n}\n";
+    let lcov = "SF:a.rs\nDA:1,1\nDA:2,1\nDA:3,0\nDA:4,0\nDA:5,1\nDA:6,1\nDA:7,1\n";
+    let dir = tree(
+        "crap-nested-coverage",
+        &[("a.rs", source), ("lcov.info", lcov)],
+    );
+    let got = report(&[&dir]);
+    assert_eq!(field(&got, "outer", "cov"), 100.0);
+    assert_eq!(field(&got, "<anonymous>", "cov"), 0.0);
+}
+
+/// Loading a module runs `const f = () => {`; that is not a test of `f`.
+#[test]
+fn defining_a_function_is_not_covering_it() {
+    let source = "export const f = (a) => {\n  one();\n  two();\n};\nconst g = () => 1;\n";
+    let lcov = "SF:a.ts\nDA:1,1\nDA:2,0\nDA:3,0\nDA:4,1\nDA:5,1\n";
+    let dir = tree(
+        "crap-definition-coverage",
+        &[("a.ts", source), ("lcov.info", lcov)],
+    );
+    let got = report(&[&dir]);
+    assert_eq!(field(&got, "f", "cov"), 0.0);
+    // with only a shared line to go on, that line still counts
+    assert_eq!(field(&got, "g", "cov"), 100.0);
+}
+
+/// `if b {` is the end of one block and the start of the next. The numbers are
+/// what `go tool cover -func` prints for this profile.
+#[test]
+fn go_coverage_counts_statements_and_keeps_blocks_apart() {
+    let source = "package a\n\nfunc F(a, b bool) int {\n\tif a {\n\t\treturn 1\n\t}\n\tif b {\n\t\tx := 1\n\t\ty := 2\n\t\treturn x + y\n\t}\n\treturn 2\n}\n";
+    let profile = "mode: set\nex.com/a/a.go:3.24,4.7 1 1\nex.com/a/a.go:4.7,6.3 1 0\nex.com/a/a.go:7.2,7.7 1 1\nex.com/a/a.go:7.7,11.3 3 0\nex.com/a/a.go:12.2,12.10 1 1\n";
+    let dir = tree(
+        "crap-go-blocks",
+        &[
+            ("a.go", source),
+            // shares a basename with the measured file, and is not in the report
+            ("cmd/a.go", "package main\n\nfunc G() int { return 1 }\n"),
+            ("go.mod", "module ex.com/a\n"),
+            ("coverage.out", profile),
+        ],
+    );
+    let got = report(&[&dir]);
+    assert_eq!(field(&got, "F", "cov"), 42.9);
+    assert!(field(&got, "G", "cov").is_null());
+}
+
+#[test]
+fn coverage_is_never_borrowed_from_a_namesake() {
+    let dir = tree(
+        "crap-namesakes",
+        &[
+            ("a/index.ts", "export function fa() { return 1 }\n"),
+            ("b/index.ts", "export function fb() { return 1 }\n"),
+            ("lcov.info", "SF:b/index.ts\nDA:1,1\n"),
+        ],
+    );
+    let got = report(&[&dir]);
+    assert!(field(&got, "fa", "cov").is_null());
+    assert_eq!(field(&got, "fb", "cov"), 100.0);
+    assert_eq!(got["coverage"]["files_matched"], 1);
+}
+
+/// Every package's own report calls its file `src/i.ts`.
+#[test]
+fn package_reports_are_read_relative_to_their_package() {
+    let dir = tree(
+        "crap-packages",
+        &[
+            ("a/src/i.ts", "export function fa() { return 1 }\n"),
+            ("b/src/i.ts", "export function fb() { return 1 }\n"),
+            ("a/coverage/lcov.info", "SF:src/i.ts\nDA:1,1\n"),
+            ("b/coverage/lcov.info", "SF:src/i.ts\nDA:1,0\n"),
+        ],
+    );
+    let [a, b] = ["a", "b"].map(|p| format!("{dir}/{p}/coverage/lcov.info"));
+    let got = report(&[&dir, "--coverage", &a, "--coverage", &b]);
+    assert_eq!(field(&got, "fa", "cov"), 100.0);
+    assert_eq!(field(&got, "fb", "cov"), 0.0);
+}
+
+#[test]
+fn every_short_circuit_and_early_exit_is_a_branch() {
+    let dir = tree(
+        "crap-branches",
+        &[
+            (
+                "a.rs",
+                "fn le(a: Option<i32>) { let Some(_x) = a else { return }; }\nfn chain(a: Option<i32>, b: bool) { if let Some(_x) = a && b && b {} }\n",
+            ),
+            (
+                "a.ts",
+                "function assign(a: any) { a ||= 1; a &&= 2; a ??= 3; a += 4; }\n",
+            ),
+        ],
+    );
+    let got = report(&[&dir]);
+    assert_eq!(field(&got, "le", "cc"), 2);
+    assert_eq!(field(&got, "chain", "cc"), 4);
+    assert_eq!(field(&got, "assign", "cc"), 4);
+}
+
+/// Signatures have no body to test, and only real test markers hide code.
+#[test]
+fn only_production_code_with_a_body_is_scored() {
+    let dir = tree(
+        "crap-what-is-scored",
+        &[
+            (
+                "a.ts",
+                "interface I { a(): void }\nfunction o(a: string): void;\nfunction o(a: any): void {}\nabstract class C { m() {} abstract n(): void }\n",
+            ),
+            (
+                "a.rs",
+                "#[cfg(feature = \"latest\")]\nfn latest() {}\n#[cfg(test)]\n// why\nfn helper() {}\n#[cfg(test)]\nimpl X { fn t() {} }\n",
+            ),
+            ("tests.rs", "fn out_of_line() {}\n"),
+            ("whole.rs", "#![cfg(test)]\nfn whole() {}\n"),
+        ],
+    );
+    let got = report(&[&dir]);
+    let mut names: Vec<_> = got["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["latest", "m", "o"]);
+    assert_eq!(field(&got, "m", "scope"), "C");
+}
+
+/// Two `From` impls are both `impl X.from`. A report is its own baseline, so
+/// comparing it with itself must find nothing.
+#[test]
+fn a_report_never_regresses_against_itself() {
+    let dir = tree(
+        "crap-self-baseline",
+        &[(
+            "a.rs",
+            "impl From<A> for X { fn from(a: A) -> X { match a { 1=>1,2=>1,3=>1,4=>1,5=>1,6=>1,_=>2 } } }\nimpl From<B> for X { fn from(a: B) -> X { match a { 1=>1,2=>1,3=>1,4=>1,_=>2 } } }\n",
+        )],
+    );
+    let baseline = format!("{dir}/baseline.json");
+    std::fs::write(&baseline, run_cli(&[&dir]).0).unwrap();
+    let (out, code) = run_cli(&[&dir, "--baseline", &baseline, "--fail-on-regression"]);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn a_file_named_twice_is_scored_once() {
+    let dir = tree("crap-named-twice", &[("a.rs", "fn once() {}\n")]);
+    let got = report(&[&dir, &format!("{dir}/a.rs")]);
+    assert_eq!(got["summary"]["files"], 1);
+    field(&got, "once", "cc");
+}
+
+/// `m.rs` is unchanged and `x/m.rs` is not; from inside `src` the first is
+/// spelled like a suffix of the second.
+#[test]
+fn a_diff_from_a_subdirectory_matches_the_right_file() {
+    let dir = tree(
+        "crap-subdirectory-diff",
+        &[
+            ("src/m.rs", "fn same() {}\n"),
+            ("src/x/m.rs", "fn old() {}\n"),
+        ],
+    );
+    let git = |args: &[&str]| {
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let status = Command::new("git")
+            .args(identity)
+            .args(args)
+            .current_dir(&dir)
+            .status();
+        assert!(status.expect("git runs").success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    // settings that change what `git diff` prints
+    git(&["config", "diff.noprefix", "true"]);
+    git(&["config", "diff.relative", "true"]);
+    std::fs::write(format!("{dir}/src/x/m.rs"), "fn old() {}\nfn new() {}\n").unwrap();
+    std::fs::write(format!("{dir}/untracked.rs"), "fn untracked() {}\n").unwrap();
+
+    let run = |rev: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_crap"))
+            .args([".", "--all", "--diff", rev])
+            .current_dir(format!("{dir}/src"))
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let got = run("HEAD");
+    assert_eq!(got["diff"]["files"], 2, "{got}");
+    assert_eq!(got["diff"]["matched_files"], 1, "{got}");
+    assert_eq!(got["diff"]["functions"], 1, "{got}");
+    field(&got, "new", "cc");
+
+    // neither commit in a range contains an untracked file
+    assert_eq!(run("HEAD...HEAD")["diff"]["files"], 0);
+}
+
+#[test]
+fn a_scan_that_finds_nothing_says_so() {
+    let dir = tree("crap-empty-scan", &[("README.md", "hi\n")]);
+    let out = Command::new(env!("CARGO_BIN_EXE_crap"))
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no source files"), "{stderr}");
+}
+
+#[test]
+fn a_threshold_must_be_positive() {
+    for threshold in ["0", "-1", "nan", "inf", "x"] {
+        let (_, code) = run_cli(&["src", &format!("--threshold={threshold}")]);
+        assert_eq!(code, 2, "{threshold}");
+    }
+}
+
+#[test]
+fn text_says_what_the_coverage_was_based_on() {
+    let dir = tree(
+        "crap-text-coverage",
+        &[("a.rs", "fn a() {}\n"), ("lcov.info", "SF:a.rs\nDA:1,1\n")],
+    );
+    let (with, _) = run_cli(&[&dir, "--format", "text"]);
+    assert!(with.contains("matched 1 of 1 file(s)"), "{with}");
+    let (without, _) = run_cli(&[&dir, "--format", "text", "--no-coverage"]);
+    assert!(without.contains("no coverage report"), "{without}");
 }

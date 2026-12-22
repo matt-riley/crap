@@ -170,6 +170,21 @@ impl Report<'_> {
             self.summary.mean,
             self.summary.crap_load,
         ));
+        out.push_str(&match &self.coverage {
+            Some(c) => format!(
+                "coverage from {} ({}) matched {} of {} file(s)\n",
+                c.source, c.format, c.files_matched, self.summary.files
+            ),
+            None => "no coverage report: every score assumes 0% covered\n".to_string(),
+        });
+        for (count, problem) in [
+            (self.summary.unparsed, "only partly parsed"),
+            (self.summary.unreadable, "unreadable"),
+        ] {
+            if count > 0 {
+                out.push_str(&format!("{count} file(s) {problem}\n"));
+            }
+        }
         if let Some(diff) = &self.diff {
             out.push_str(&format!(
                 "scoring {} function(s) touched by {} ({} changed file(s) matched)\n",
@@ -190,7 +205,7 @@ impl Report<'_> {
         }
         if self.findings.len() > shown {
             out.push_str(&format!(
-                "{} finding(s) above the threshold withheld by --top\n",
+                "{} more finding(s) withheld by --top\n",
                 self.findings.len() - shown
             ));
         }
@@ -228,7 +243,7 @@ impl Report<'_> {
         }
         if self.findings.len() > shown {
             out.push_str(&format!(
-                "{} finding(s) above the threshold withheld by --top\n",
+                "{} more finding(s) withheld by --top\n",
                 self.findings.len() - shown
             ));
         }
@@ -320,7 +335,7 @@ mod tests {
     fn text_respects_top_and_says_what_it_hid() {
         let out = report(findings(10)).render_text(3);
         assert_eq!(out.lines().filter(|l| l.contains("cc ")).count(), 3);
-        assert!(out.contains("7 finding(s) above the threshold withheld by --top"));
+        assert!(out.contains("7 more finding(s) withheld by --top"));
     }
 
     #[test]

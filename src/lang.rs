@@ -4,8 +4,9 @@
 use std::path::Path;
 use tree_sitter::Language;
 
-/// Every supported grammar spells its logical-and/or node `binary_expression`.
-const OPERATOR_KIND: &str = "binary_expression";
+/// Every supported grammar spells its logical-and/or node `binary_expression`;
+/// TypeScript's short-circuiting `a ??= b` is an assignment with an operator.
+const OPERATOR_KINDS: &[&str] = &["binary_expression", "augmented_assignment_expression"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -21,19 +22,18 @@ pub struct Spec {
     pub functions: &'static [&'static str],
     /// Node kinds that each contribute one decision point.
     pub branches: &'static [&'static str],
-    /// Operators of `binary_expression` that each contribute one decision point.
+    /// Operators that each contribute one decision point.
     pub ops: &'static [&'static str],
 }
 
+/// Signatures (interface members, overloads, abstract methods) are absent on
+/// purpose: they have no body to be complicated or untested.
 const TS_FUNCTIONS: &[&str] = &[
     "function_declaration",
     "generator_function_declaration",
     "function_expression",
     "arrow_function",
     "method_definition",
-    "method_signature",
-    "abstract_method_signature",
-    "function_signature",
     "generator_function",
 ];
 const TS_BRANCHES: &[&str] = &[
@@ -47,7 +47,7 @@ const TS_BRANCHES: &[&str] = &[
     "catch_clause",
     "ternary_expression",
 ];
-const TS_OPS: &[&str] = &["&&", "||", "??"];
+const TS_OPS: &[&str] = &["&&", "||", "??", "&&=", "||=", "??="];
 const TS_SPEC: Spec = Spec {
     functions: TS_FUNCTIONS,
     branches: TS_BRANCHES,
@@ -139,7 +139,7 @@ impl Lang {
 }
 
 pub fn is_operator(node_kind: &str) -> bool {
-    node_kind == OPERATOR_KIND
+    OPERATOR_KINDS.contains(&node_kind)
 }
 
 #[cfg(test)]

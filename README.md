@@ -76,8 +76,9 @@ repository root, then at the working directory.
 
 `--coverage` is repeatable and reports are merged: entries naming the same
 file are combined, hits summed, so a unit and an integration report can be
-passed together. Only genuinely different files that share a suffix (two
-`mod.rs`) stay unmatched rather than guessed at.
+passed together. Names are read relative to where each report sits, so the
+`src/index.ts` in `packages/a/coverage/lcov.info` and the one in
+`packages/b/coverage/lcov.info` stay two different files.
 
 ### Generating a coverage report
 
@@ -94,16 +95,21 @@ Complexity is `1 + ` one point per site:
 
 | Language | Counted |
 |---|---|
-| TS / JS | `if`, `for`, `for…in/of`, `while`, `do`, `case`, `default`, `catch`, `? :`, `&&`, `\|\|`, `??` |
-| Rust | `if`, `while`, `for`, `loop`, each `match` arm, `&&`, `\|\|`, `?` |
+| TS / JS | `if`, `for`, `for…in/of`, `while`, `do`, `case`, `default`, `catch`, `? :`, `&&`, `\|\|`, `??`, `&&=`, `\|\|=`, `??=` |
+| Rust | `if`, `while`, `for`, `loop`, each `match` arm, `let … else`, `&&`, `\|\|` (`let` chains included), `?` |
 | Go | `if`, `for`, each `case` and `select` clause, `default`, `&&`, `\|\|` |
 | Lua | `if`, `elseif`, `while`, `repeat`, `for`, `and`, `or` |
 
-Two rules worth knowing:
+Three rules worth knowing:
 
 - **Nested functions are scored separately.** A closure inside a function does
-  not inflate its parent's complexity; both get their own row. Coverage then
-  attributes to whichever function the lines actually belong to.
+  not inflate its parent's complexity; both get their own row. Coverage works
+  the same way: lines inside the closure count for the closure and not for its
+  parent.
+- **Defining a function is not covering it.** Loading a module runs the line
+  `const f = () => {`, so reports mark it covered whether or not anything calls
+  `f`. Lines a function shares with the code around it are left out of its
+  coverage, unless they are all it has.
 - **Every `match` arm and `case` clause counts**, including `_` and `default`,
   because each one is a path through the function that someone can break.
   Enum-dispatch `match`es therefore score higher than they look — that is the
@@ -118,9 +124,13 @@ misread this tool. The JSON says `"coverage": null` when this happens, and
 individual functions get `"cov": null` when the report exists but says nothing
 about them. `null` means *unmeasured*; `0.0` means *measured and untested*.
 
-Coverage files name paths relative to wherever their tool ran, so `crap` also
-matches on trailing path suffixes (`src/a/mod.rs` → `a/mod.rs` → `mod.rs`) and
-refuses to guess when a suffix is ambiguous. `coverage.files_matched` in the
+Coverage files name paths relative to wherever their tool ran. `crap` looks for
+each name on disk first: from the report's own directory upwards, under a
+Cobertura `<source>`, or through the module line in `go.mod`. A name found that
+way matches that file only. A name that is not on disk (a report built in a
+container, say) is matched when it and the scanned path end the same way and
+only one pairing is possible. A shared basename is never enough:
+`b/index.ts` says nothing about `a/index.ts`. `coverage.files_matched` in the
 summary tells you how many scanned files actually matched — compare it against
 `summary.files` before believing anything.
 
@@ -147,7 +157,8 @@ falls inside it. Deleted lines have no position in the new file, so removing
 code from inside a function does not by itself flag it — the usual caveat of
 diff-based tooling. Untracked files are included in full, because a new file is
 the most likely thing to be written during feature work and `git diff` alone
-does not show it.
+does not show it. A range (`main...HEAD`) compares two commits, so untracked files
+are left out of it.
 
 **The summary keeps its meaning.** `summary.files` and `summary.functions`
 always describe the whole scan; `offenders`, `worst`, `mean` and `crap_load`
@@ -185,7 +196,10 @@ Diff scans still accept it, but comparing different diffs can flag functions
 that were absent from the original diff as new.
 
 Functions are matched by file, scope and name rather than line, so unrelated
-edits cannot fake a regression. An offender is marked `regressed` when it
+edits cannot fake a regression. Functions that share all three (two `From`
+impls, a getter and its setter, closures) are matched by score.
+Recapture the baseline when you upgrade `crap`: a version that measures
+coverage or complexity more accurately moves scores your code did not. An offender is marked `regressed` when it
 scored worse than in the baseline or was not there at all; findings carry a
 `before` score and `summary.regressed` counts them. Only offenders can
 regress, so a baseline captured without `--all` still works — absent then just
@@ -243,11 +257,13 @@ Always skipped: `node_modules/`, `target/`, `dist/`, `build/`, `out/`,
 `vendor/`, `coverage/`, `__pycache__/`, plus anything git-ignored.
 
 Skipped unless `--include-tests`: `tests/`, `test/`, `__tests__/`, `spec/`,
-`testdata/`, `*.test.*`, `*.spec.*`, `*_test.go`, and in Rust `#[cfg(test)]`
-modules and `#[test]` functions. Test code is complex by nature and is not what
+`testdata/`, `*.test.*`, `*.spec.*`, `*_test.go`, `*_test.lua`, `*_spec.lua`,
+`tests.rs`, `*_tests.rs`, and in Rust anything under `#[cfg(test)]` or
+`#[test]` (`#[tokio::test]` and `#[rstest]` too). Signatures without a body
+(interface members, overloads, abstract methods) are not functions to score. Test code is complex by nature and is not what
 anyone means by risky untested logic. Note that these are path patterns matched
 against the path as printed — `crap tests/` finds nothing without
-`--include-tests`.
+`--include-tests`. A scan that finds no files says so on stderr.
 
 `--exclude` takes further gitignore-style patterns.
 
@@ -257,8 +273,11 @@ against the path as printed — `crap tests/` finds nothing without
   staying under the threshold trips neither gate.
 - JavaScript is parsed with the TypeScript/TSX grammars rather than a dedicated
   JS grammar. Fine in practice; add `tree-sitter-javascript` if it ever isn't.
-- Coverage is line-based, so a function with a single untested line inside a
-  covered block scores exactly that line as uncovered.
+- Rust macro arguments are raw tokens to the parser, so branches and closures
+  inside `tokio::select!`, `assert!` and the like are not counted.
+- Coverage is line-based (Go's is statement-based, and matches `go tool cover
+  -func`), so a function with a single untested line inside a covered block
+  scores exactly that line as uncovered.
 
 ## Releasing
 

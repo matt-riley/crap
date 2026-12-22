@@ -4,6 +4,7 @@ pub mod baseline;
 pub mod coverage;
 pub mod diff;
 pub mod lang;
+pub mod paths;
 pub mod report;
 pub mod score;
 

@@ -3,11 +3,13 @@ use crap_cli::baseline::Baseline;
 use crap_cli::coverage::{self, Coverage};
 use crap_cli::diff::{self, Changed};
 use crap_cli::lang::Lang;
+use crap_cli::paths::Scanned;
 use crap_cli::report::{CovInfo, DiffInfo, Dropped, Finding, Report, Summary};
 use crap_cli::score::{self, Options};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use tree_sitter::Parser as TreeSitter;
@@ -62,7 +64,7 @@ struct Cli {
     diff_file: Option<PathBuf>,
 
     /// CRAP score above which a function is reported
-    #[arg(long, default_value_t = 30.0, value_name = "N")]
+    #[arg(long, default_value_t = 30.0, value_name = "N", value_parser = positive)]
     threshold: f64,
 
     /// Maximum findings to report
@@ -110,6 +112,14 @@ struct Cli {
     quiet: bool,
 }
 
+/// A threshold of zero would divide the crap load by it.
+fn positive(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(value) if value > 0.0 && value.is_finite() => Ok(value),
+        _ => Err("must be a number above 0".to_string()),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Format {
     Json,
@@ -141,6 +151,11 @@ const TEST_SKIP: &[&str] = &[
     "*.test.*",
     "*.spec.*",
     "*_test.go",
+    "*_test.lua",
+    "*_spec.lua",
+    // `#[cfg(test)] mod tests;` keeps the attribute in another file.
+    "tests.rs",
+    "*_tests.rs",
 ];
 
 fn main() -> ExitCode {
@@ -155,16 +170,21 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<ExitCode, String> {
-    let coverage = load_coverage(cli)?;
+    let repo = diff::toplevel(scan_dir(cli));
+    let coverage = load_coverage(cli, repo.as_deref())?;
     let baseline = cli.baseline.as_deref().map(Baseline::load).transpose()?;
-    let changed = load_diff(cli)?;
+    let changed = load_diff(cli, repo.as_deref())?;
     if changed.is_none() && baseline.as_ref().is_some_and(|b| b.diff_filtered) {
         return Err(
             "a full scan needs a complete baseline; regenerate without --diff or --diff-file"
                 .into(),
         );
     }
-    let files = collect(cli)?;
+    let (files, unwalkable) = collect(cli, repo.as_deref())?;
+    if files.is_empty() {
+        // Nothing scanned is not the same as nothing wrong.
+        eprintln!("crap: warning: no source files to score (see Skips in the README)");
+    }
 
     let parsed: Vec<Parsed> = files
         .par_iter()
@@ -173,43 +193,23 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
         })
         .collect();
 
-    let mut scored = Vec::new();
-    let mut covered_files = 0usize;
-    let mut diff_files = 0usize;
-    let mut total_functions = 0;
-    for file in &parsed {
-        let lines = coverage.as_ref().and_then(|c| c.file_lines(&file.path));
-        if lines.is_some() {
-            covered_files += 1;
-        }
-        // Match the diff once per file rather than once per function.
-        let ranges = changed.as_ref().and_then(|c| c.ranges_for(&file.path));
-        if ranges.is_some() {
-            diff_files += 1;
-        }
-        total_functions += file.funcs.len();
-        for func in &file.funcs {
-            if changed.is_some()
-                && !ranges.is_some_and(|r| diff::overlaps(r, func.line, func.end_line))
-            {
-                continue;
-            }
-            let cov = lines.and_then(|l| coverage::pct_in(l, func.line, func.end_line));
-            scored.push(to_finding(
-                file,
-                func,
-                cov,
-                cli.threshold,
-                baseline.as_ref(),
-            ));
-        }
+    let scanned: Vec<Scanned> = files.into_iter().map(|file| file.scanned).collect();
+    let covered = coverage.as_ref().map(|c| c.assign(&scanned));
+    let touched = changed.as_ref().map(|c| c.assign(&scanned));
+    let mut scored = score_all(&parsed, covered.as_deref(), cli.threshold);
+    if let Some(baseline) = &baseline {
+        compare(&mut scored, baseline);
+    }
+    let total_functions = scored.len();
+    if let Some(touched) = &touched {
+        keep_touched(&mut scored, &parsed, touched);
     }
 
-    let summary = summarize(&scored, &parsed, total_functions, cli.threshold);
+    let mut summary = summarize(&scored, &parsed, total_functions, cli.threshold);
+    summary.unreadable += unwalkable;
     scored.sort_by(|a, b| {
         b.crap
-            .partial_cmp(&a.crap)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.crap)
             .then(b.cc.cmp(&a.cc))
             .then(a.file.cmp(&b.file))
             .then(a.line.cmp(&b.line))
@@ -225,12 +225,12 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
         coverage: coverage.as_ref().map(|c| CovInfo {
             source: c.source.clone(),
             format: c.format,
-            files_matched: covered_files,
+            files_matched: matched(&covered),
         }),
         diff: changed.as_ref().map(|c| DiffInfo {
             source: diff_source(cli),
             files: c.files,
-            matched_files: diff_files,
+            matched_files: matched(&touched),
             functions: scored.len(),
         }),
         summary,
@@ -243,12 +243,12 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
     };
 
     if !cli.quiet {
-        match cli.format {
-            Format::Json => println!("{}", report.render_json(cli.max_tokens, cli.top)),
-            Format::Github => print!("{}", report.render_github(cli.top)),
-            Format::Summary => println!("{}", report.render_json(0, 0)),
-            Format::Text => print!("{}", report.render_text(cli.top)),
-        }
+        print(&match cli.format {
+            Format::Json => report.render_json(cli.max_tokens, cli.top) + "\n",
+            Format::Github => report.render_github(cli.top),
+            Format::Summary => report.render_json(0, 0) + "\n",
+            Format::Text => report.render_text(cli.top),
+        })?;
     }
 
     if (cli.fail_above && !report.ok) || (cli.fail_on_regression && report.summary.regressed > 0) {
@@ -257,8 +257,25 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Write the report. A reader that stopped early (`crap … | head`) has what it
+/// wanted, and the exit code still has to carry the verdict.
+fn print(text: &str) -> Result<(), String> {
+    use std::io::{ErrorKind, Write};
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("cannot write report: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// How many scanned files a report or diff had something to say about.
+fn matched<T>(assigned: &Option<Vec<Option<T>>>) -> usize {
+    assigned.iter().flatten().flatten().count()
+}
+
 struct File {
     path: PathBuf,
+    scanned: Scanned,
     display: String,
     lang: Lang,
 }
@@ -304,33 +321,62 @@ fn parse_file(parser: &mut TreeSitter, file: &File, cli: &Cli) -> Parsed {
     }
 }
 
-fn to_finding(
-    file: &Parsed,
-    func: &score::Func,
-    cov: Option<f64>,
+/// Every function in the scan, in the order it was parsed.
+fn score_all(
+    parsed: &[Parsed],
+    covered: Option<&[Option<&[coverage::Point]>]>,
     threshold: f64,
-    baseline: Option<&Baseline>,
-) -> Finding {
-    let crap = score::crap(func.cc, cov);
-    let rounded = round1(crap);
-    let before = baseline.and_then(|b| b.before(&file.path, func.scope.as_deref(), &func.name));
-    // Only offenders can regress, so a baseline captured without `--all`
-    // still works: absent there means newly over the line.
-    let regressed = baseline.is_some()
-        && crap > threshold
-        && before.is_none_or(|before| rounded > round1(before));
-    Finding {
-        file: file.path.clone(),
-        line: func.line,
-        name: func.name.clone(),
-        scope: func.scope.clone(),
-        sig: func.sig.clone(),
-        cc: func.cc,
-        cov: cov.map(round1),
-        crap: rounded,
-        before: before.map(round1),
-        regressed,
-        sev: score::severity(crap, threshold),
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (i, file) in parsed.iter().enumerate() {
+        let points = covered.and_then(|c| c[i]);
+        for func in &file.funcs {
+            let cov = points.and_then(|p| coverage::of_function(p, func));
+            // Judge the number that gets printed, so a function shown as 30.0
+            // is never reported as over a threshold of 30.
+            let crap = round1(score::crap(func.cc, cov));
+            out.push(Finding {
+                file: file.path.clone(),
+                line: func.line,
+                name: func.name.clone(),
+                scope: func.scope.clone(),
+                sig: func.sig.clone(),
+                cc: func.cc,
+                cov: cov.map(round1),
+                crap,
+                before: None,
+                regressed: false,
+                sev: score::severity(crap, threshold),
+            });
+        }
+    }
+    out
+}
+
+/// Drop every finding the diff did not reach. `scored` is still in the order
+/// `score_all` produced it.
+fn keep_touched(scored: &mut Vec<Finding>, parsed: &[Parsed], touched: &[Option<&[(u32, u32)]>]) {
+    let mut keep = parsed.iter().zip(touched).flat_map(|(file, ranges)| {
+        file.funcs
+            .iter()
+            .map(move |f| ranges.is_some_and(|r| diff::overlaps(r, f.line, f.end_line)))
+    });
+    scored.retain(|_| keep.next().unwrap_or(false));
+}
+
+/// Mark what is new or worse. Only offenders can regress, so a baseline
+/// captured without `--all` still works: absent there means newly over the
+/// line.
+fn compare(scored: &mut [Finding], baseline: &Baseline) {
+    let functions: Vec<_> = scored
+        .iter()
+        .map(|f| (f.file.as_str(), f.scope.as_deref(), f.name.as_str(), f.crap))
+        .collect();
+    let before = baseline.before(&functions);
+    for (finding, before) in scored.iter_mut().zip(before) {
+        finding.before = before.map(round1);
+        finding.regressed =
+            finding.sev != "ok" && finding.before.is_none_or(|before| finding.crap > before);
     }
 }
 
@@ -369,7 +415,7 @@ fn round1(value: f64) -> f64 {
 
 /// The patch to score against, from git or from a file. `None` means score
 /// everything.
-fn load_diff(cli: &Cli) -> Result<Option<Changed>, String> {
+fn load_diff(cli: &Cli, repo: Option<&Path>) -> Result<Option<Changed>, String> {
     if let Some(path) = &cli.diff_file {
         let text = if path.as_os_str() == "-" {
             let mut buffer = String::new();
@@ -380,7 +426,9 @@ fn load_diff(cli: &Cli) -> Result<Option<Changed>, String> {
             std::fs::read_to_string(path)
                 .map_err(|e| format!("cannot read diff {}: {e}", path.display()))?
         };
-        return Ok(Some(Changed::parse(&text)));
+        let roots = repo.into_iter().chain([Path::new(".")]);
+        let roots = roots.map(Path::to_path_buf).collect();
+        return Ok(Some(Changed::parse(&text).relative_to(roots)));
     }
     match &cli.diff {
         Some(rev) => Changed::from_git(rev, scan_dir(cli)).map(Some),
@@ -404,12 +452,12 @@ fn scan_dir(cli: &Cli) -> &Path {
 /// the tree that was pointed at, its repository root, then the working
 /// directory. Anchoring on the scanned tree keeps `crap /other/repo` from
 /// reading whatever report happens to sit in the caller's cwd.
-fn discovery_roots(cli: &Cli) -> Vec<PathBuf> {
+fn discovery_roots(cli: &Cli, repo: Option<&Path>) -> Vec<PathBuf> {
     let base = scan_dir(cli);
     let mut roots = vec![base.to_owned()];
-    for root in diff::toplevel(base).into_iter().chain([PathBuf::from(".")]) {
-        if !roots.contains(&root) {
-            roots.push(root);
+    for root in repo.into_iter().chain([Path::new(".")]) {
+        if !roots.iter().any(|known| known == root) {
+            roots.push(root.to_path_buf());
         }
     }
     roots
@@ -424,20 +472,21 @@ fn diff_source(cli: &Cli) -> String {
     }
 }
 
-fn load_coverage(cli: &Cli) -> Result<Option<Coverage>, String> {
+fn load_coverage(cli: &Cli, repo: Option<&Path>) -> Result<Option<Coverage>, String> {
     if cli.no_coverage {
         return Ok(None);
     }
     if !cli.coverage.is_empty() {
         return Coverage::load_all(&cli.coverage).map(Some);
     }
-    coverage::auto_discover(&discovery_roots(cli))
+    coverage::auto_discover(&discovery_roots(cli, repo))
         .as_deref()
         .map(Coverage::load)
         .transpose()
 }
 
-fn collect(cli: &Cli) -> Result<Vec<File>, String> {
+/// The files to scan, and how many entries could not even be listed.
+fn collect(cli: &Cli, repo: Option<&Path>) -> Result<(Vec<File>, usize), String> {
     // A typo'd path must not look like a clean report.
     for path in &cli.paths {
         if !path.exists() {
@@ -477,9 +526,15 @@ fn collect(cli: &Cli) -> Result<Vec<File>, String> {
         .git_exclude(true)
         .overrides(overrides);
 
+    let root = repo.unwrap_or(scan_dir(cli)).canonicalize().ok();
     let mut files = Vec::new();
+    let mut unwalkable = 0;
+    let mut seen = HashSet::new();
     for entry in builder.build() {
-        let Ok(entry) = entry else { continue };
+        let Ok(entry) = entry else {
+            unwalkable += 1;
+            continue;
+        };
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
@@ -487,11 +542,21 @@ fn collect(cli: &Cli) -> Result<Vec<File>, String> {
         let Some(lang) = Lang::from_path(path) else {
             continue;
         };
+        let real = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        // `crap src src/main.rs` names one file twice.
+        if !seen.insert(real.clone()) {
+            continue;
+        }
+        let inside = root.as_ref().and_then(|root| real.strip_prefix(root).ok());
         files.push(File {
             path: path.to_path_buf(),
             display: crap_cli::normalize_path(&path.to_string_lossy()),
+            scanned: Scanned {
+                name: crap_cli::normalize_path(&inside.unwrap_or(path).to_string_lossy()),
+                real,
+            },
             lang,
         });
     }
-    Ok(files)
+    Ok((files, unwalkable))
 }

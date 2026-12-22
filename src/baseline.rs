@@ -26,7 +26,9 @@ struct Document {
 type Key = (String, Option<String>, String);
 
 pub struct Baseline {
-    scores: HashMap<Key, f64>,
+    /// Every score recorded under a key: names are not unique, so closures,
+    /// getter/setter pairs and `From` impls all share one.
+    scores: HashMap<Key, Vec<f64>>,
     /// The capture excluded functions outside its diff.
     pub diff_filtered: bool,
 }
@@ -45,26 +47,63 @@ impl Baseline {
                 path.display()
             ));
         }
+        let mut scores: HashMap<Key, Vec<f64>> = HashMap::new();
+        for f in document.findings {
+            scores
+                .entry((f.file, f.scope, f.name))
+                .or_default()
+                .push(f.crap);
+        }
         Ok(Self {
             diff_filtered: document.dropped.unchanged > 0,
-            scores: document
-                .findings
-                .into_iter()
-                .map(|f| ((f.file, f.scope, f.name), f.crap))
-                .collect(),
+            scores,
         })
     }
 
-    /// The score this function had in the baseline, keyed on identity rather
-    /// than line number so edits elsewhere cannot fake a regression.
-    pub fn before(&self, file: &str, scope: Option<&str>, name: &str) -> Option<f64> {
-        self.scores
-            .get(&(
+    /// The score each function had in the baseline, keyed on identity rather
+    /// than line number so edits elsewhere cannot fake a regression. Pass every
+    /// function in the scan: ones sharing a name are told apart by what is left
+    /// once the others are accounted for.
+    pub fn before(&self, functions: &[(&str, Option<&str>, &str, f64)]) -> Vec<Option<f64>> {
+        let mut groups: HashMap<Key, Vec<usize>> = HashMap::new();
+        for (i, (file, scope, name, _)) in functions.iter().enumerate() {
+            let key = (
                 file.to_string(),
                 scope.map(str::to_string),
                 name.to_string(),
-            ))
-            .copied()
+            );
+            if self.scores.contains_key(&key) {
+                groups.entry(key).or_default().push(i);
+            }
+        }
+        let mut out = vec![None; functions.len()];
+        for (key, members) in groups {
+            pair(&self.scores[&key], &members, functions, &mut out);
+        }
+        out
+    }
+}
+
+/// Unchanged scores pair with themselves; whatever remains pairs worst with
+/// worst, so a leftover is a new function.
+fn pair(
+    scores: &[f64],
+    members: &[usize],
+    functions: &[(&str, Option<&str>, &str, f64)],
+    out: &mut [Option<f64>],
+) {
+    let mut left = scores.to_vec();
+    let mut changed = Vec::new();
+    for &i in members {
+        match left.iter().position(|score| *score == functions[i].3) {
+            Some(at) => out[i] = Some(left.swap_remove(at)),
+            None => changed.push(i),
+        }
+    }
+    left.sort_by(|a, b| b.total_cmp(a));
+    changed.sort_by(|a, b| functions[*b].3.total_cmp(&functions[*a].3));
+    for (i, score) in changed.into_iter().zip(left) {
+        out[i] = Some(score);
     }
 }
 
@@ -91,12 +130,32 @@ mod tests {
         );
         let baseline = Baseline::load(&path).unwrap();
         assert_eq!(
-            baseline.before("src/a.rs", Some("impl A"), "run"),
-            Some(156.0)
+            baseline.before(&[
+                ("src/a.rs", Some("impl A"), "run", 200.0),
+                ("src/b.rs", None, "plain", 2.0),
+                ("src/a.rs", None, "run", 156.0),
+                ("src/a.rs", Some("impl A"), "other", 156.0),
+            ]),
+            [Some(156.0), Some(2.0), None, None]
         );
-        assert_eq!(baseline.before("src/b.rs", None, "plain"), Some(2.0));
-        assert_eq!(baseline.before("src/a.rs", None, "run"), None);
-        assert_eq!(baseline.before("src/a.rs", Some("impl A"), "other"), None);
+    }
+
+    #[test]
+    fn functions_sharing_a_name_are_told_apart() {
+        let key = ("a.rs".to_string(), None, "from".to_string());
+        let baseline = Baseline {
+            scores: HashMap::from([(key, vec![72.0, 42.0])]),
+            diff_filtered: false,
+        };
+        let before = |scores: &[f64]| {
+            let functions: Vec<_> = scores.iter().map(|s| ("a.rs", None, "from", *s)).collect();
+            baseline.before(&functions)
+        };
+        assert_eq!(before(&[42.0, 72.0]), [Some(42.0), Some(72.0)]);
+        // one got worse: only that one has a different score to explain
+        assert_eq!(before(&[90.0, 72.0]), [Some(42.0), Some(72.0)]);
+        // a third appeared
+        assert_eq!(before(&[72.0, 90.0, 42.0]), [Some(72.0), None, Some(42.0)]);
     }
 
     #[test]
