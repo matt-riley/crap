@@ -1,9 +1,8 @@
 //! Changed-line detection for feature work: score only the functions a branch
 //! touched, so a diff against `main` answers "is *my* code risky?".
 //!
-//! A function is considered changed when any line added by the diff falls
-//! inside it. Deleted lines have no position in the new file, so deleting code
-//! from inside a function does not by itself flag it.
+//! A function is considered changed when a line added by the diff falls inside
+//! it, or when lines were deleted from between two of the lines it still has.
 
 use crate::paths::{self, Bases, Scanned};
 use std::collections::HashMap;
@@ -121,15 +120,15 @@ impl Changed {
     }
 
     fn close(&mut self, hunk: &mut Hunk, current: &Option<String>) {
-        let added = std::mem::take(hunk).added;
+        let touched = std::mem::take(hunk).touched;
         if let Some(path) = current
-            && !added.is_empty()
+            && !touched.is_empty()
         {
-            self.ranges.entry(path.clone()).or_default().extend(added);
+            self.ranges.entry(path.clone()).or_default().extend(touched);
         }
     }
 
-    /// Added-line ranges for each scanned file; `None` where the diff does not
+    /// Touched ranges for each scanned file; `None` where the diff does not
     /// touch it.
     pub fn assign(&self, files: &[Scanned]) -> Vec<Option<&[(u32, u32)]>> {
         let (names, ranges): (Vec<_>, Vec<_>) = self
@@ -163,7 +162,9 @@ struct Hunk {
     new_left: u32,
     /// Next line number in the new file.
     line: u32,
-    added: Vec<(u32, u32)>,
+    /// Lines added, and gaps left by deletions: a gap in front of line `n` is
+    /// `(n, n - 1)`, which overlaps exactly the functions on both sides of it.
+    touched: Vec<(u32, u32)>,
 }
 
 impl Hunk {
@@ -175,8 +176,9 @@ impl Hunk {
         Some(Self {
             old_left,
             new_left,
-            line,
-            added: Vec::new(),
+            // With nothing on the new side the header names the line before.
+            line: line + u32::from(new_left == 0),
+            touched: Vec::new(),
         })
     }
 
@@ -188,14 +190,24 @@ impl Hunk {
     fn take(&mut self, raw: &str) -> bool {
         match raw.as_bytes().first() {
             Some(b'+') => {
-                match self.added.last_mut() {
+                match self.touched.last_mut() {
                     Some((_, end)) if *end + 1 == self.line => *end = self.line,
-                    _ => self.added.push((self.line, self.line)),
+                    _ => self.touched.push((self.line, self.line)),
                 }
                 self.line += 1;
                 self.new_left = self.new_left.saturating_sub(1);
             }
-            Some(b'-') => self.old_left = self.old_left.saturating_sub(1),
+            Some(b'-') => {
+                // Right after an addition the gap says nothing new.
+                if self
+                    .touched
+                    .last()
+                    .is_none_or(|(_, end)| end + 1 != self.line)
+                {
+                    self.touched.push((self.line, self.line.saturating_sub(1)));
+                }
+                self.old_left = self.old_left.saturating_sub(1);
+            }
             // "\\ No newline at end of file"
             Some(b'\\') => {}
             // Context. Some tools strip the space off a blank one.
@@ -272,6 +284,7 @@ fn truncate(text: &str, max: usize) -> String {
     format!("{}…", &text[..cut])
 }
 
+/// Whether any range reaches into the function on lines `start..=end`.
 pub fn overlaps(ranges: &[(u32, u32)], start: u32, end: u32) -> bool {
     ranges
         .iter()
@@ -478,6 +491,25 @@ new file mode 100644
         );
         assert_eq!(changed.files, 1);
         assert_eq!(changed.ranges_for("x.lua").unwrap(), vec![(2, 3)]);
+    }
+
+    /// Lines gone from inside a function touch it; a neighbour that vanished
+    /// whole does not touch what is left on either side.
+    #[test]
+    fn a_deletion_touches_only_what_surrounds_it() {
+        // Lines 1-3 and 4-6 are functions; what was between or in them went.
+        for (hunk, first, second) in [
+            ("@@ -3,2 +2,0 @@\n-x\n-y\n", true, false),
+            ("@@ -4,2 +3,0 @@\n-x\n-y\n", false, false),
+            ("@@ -5 +4,0 @@\n-x\n", false, true),
+            ("@@ -1,4 +1,3 @@\n a\n-x\n b\n c\n", true, false),
+            ("@@ -1,2 +0,0 @@\n-x\n-y\n", false, false),
+        ] {
+            let changed = Changed::parse(&format!("--- a/x.rs\n+++ b/x.rs\n{hunk}"));
+            let ranges = changed.ranges_for("x.rs").unwrap();
+            assert_eq!(overlaps(&ranges, 1, 3), first, "{hunk}");
+            assert_eq!(overlaps(&ranges, 4, 6), second, "{hunk}");
+        }
     }
 
     #[test]

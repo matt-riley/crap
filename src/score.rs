@@ -6,6 +6,7 @@
 //! additive and coverage attribution stays coherent.
 
 use crate::lang::{Lang, Spec, is_operator};
+use crate::macros::Expander;
 use tree_sitter::{Node, Tree};
 
 #[derive(Debug, Clone)]
@@ -95,74 +96,102 @@ pub fn crap_load(cc: u32, cov: Option<f64>, threshold: f64) -> f64 {
 }
 
 pub fn discover(tree: &Tree, src: &[u8], lang: Lang, options: Options) -> Vec<Func> {
-    let spec = lang.spec();
-    let mut out: Vec<Func> = Vec::new();
-    // Each node carries the scope that qualifies its name and the index in
-    // `out` of the function enclosing it.
-    let mut stack: Vec<(Node, Option<String>, Option<usize>)> =
-        vec![(tree.root_node(), None, None)];
-
-    while let Some((node, scope, mut enclosing)) = stack.pop() {
-        if !options.include_tests && lang == Lang::Rust && is_rust_test(node, src) {
-            continue;
-        }
-
-        let mut child_scope = scope.clone();
-
-        if lang.is_function(node.kind()) {
-            let name = func_name(node, src);
-            let func_scope = if lang == Lang::Go && node.kind() == "method_declaration" {
-                go_receiver(node, src).or(scope)
-            } else {
-                scope
-            };
-            let display = match &func_scope {
-                Some(s) => format!("{s}.{name}"),
-                None => name.clone(),
-            };
-            let span = Span::of(node, src);
-            if let Some(parent) = enclosing.replace(out.len()) {
-                out[parent].nested.push(span);
-            }
-            out.push(Func {
-                name,
-                scope: func_scope,
-                sig: options.snippet.then(|| signature(node, src)),
-                line: span.start.0,
-                end_line: span.end.0,
-                cc: complexity(node, src, spec),
-                span,
-                nested: Vec::new(),
-            });
-            child_scope = Some(display);
-        } else if let Some(s) = scope_name(node, src, lang) {
-            child_scope = Some(s);
-        }
-
-        for child in children_of(node).into_iter().rev() {
-            stack.push((child, child_scope.clone(), enclosing));
-        }
-    }
-
-    out
+    let mut walker = Walker {
+        src,
+        lang,
+        options,
+        expander: (lang == Lang::Rust).then(|| Expander::new(src)),
+        out: Vec::new(),
+    };
+    walker.walk(tree.root_node(), None, None);
+    walker.out
 }
 
-/// Complexity of `node`'s own body: decisions inside nested functions belong to
-/// those functions, not to this one.
-pub fn complexity(node: Node, src: &[u8], spec: &Spec) -> u32 {
-    let root_id = node.id();
-    let mut cc = 1u32;
-    let mut stack = vec![node];
+struct Walker<'a> {
+    src: &'a [u8],
+    lang: Lang,
+    options: Options,
+    /// Only Rust hides code inside macro calls.
+    expander: Option<Expander>,
+    out: Vec<Func>,
+}
 
-    while let Some(n) = stack.pop() {
-        if n.id() != root_id && spec.functions.contains(&n.kind()) {
-            continue;
+impl Walker<'_> {
+    /// Visit `root` and everything under it. Each node carries the scope that
+    /// qualifies its name and the index in `out` of the function enclosing it,
+    /// which is the one its decisions belong to.
+    fn walk(&mut self, root: Node, scope: Option<String>, enclosing: Option<usize>) {
+        let mut stack = vec![(root, scope, enclosing)];
+        while let Some((node, mut scope, mut enclosing)) = stack.pop() {
+            if !self.options.include_tests
+                && self.lang == Lang::Rust
+                && is_rust_test(node, self.src)
+            {
+                continue;
+            }
+
+            if self.lang.is_function(node.kind()) {
+                (scope, enclosing) = self.enter(node, scope, enclosing);
+            } else {
+                self.decide(enclosing, decisions(node, self.src, self.lang.spec()));
+                scope = scope_name(node, self.src, self.lang).or(scope);
+            }
+
+            if node.kind() == "macro_invocation"
+                && let Some(expander) = &mut self.expander
+                && let Some(found) = expander.expand(node, self.src)
+            {
+                self.decide(enclosing, found.decisions);
+                if let Some(tree) = found.tree {
+                    self.walk(tree.root_node(), scope.clone(), enclosing);
+                }
+            }
+
+            for child in children_of(node).into_iter().rev() {
+                stack.push((child, scope.clone(), enclosing));
+            }
         }
-        cc += decisions(n, src, spec);
-        stack.extend(children_of(n));
     }
 
-    cc
+    fn decide(&mut self, enclosing: Option<usize>, count: u32) {
+        if let Some(func) = enclosing {
+            self.out[func].cc += count;
+        }
+    }
+
+    /// Record a function; returns the scope and enclosing index for its body.
+    fn enter(
+        &mut self,
+        node: Node,
+        scope: Option<String>,
+        enclosing: Option<usize>,
+    ) -> (Option<String>, Option<usize>) {
+        let name = func_name(node, self.src);
+        let scope = if self.lang == Lang::Go && node.kind() == "method_declaration" {
+            go_receiver(node, self.src).or(scope)
+        } else {
+            scope
+        };
+        let display = match &scope {
+            Some(s) => format!("{s}.{name}"),
+            None => name.clone(),
+        };
+        let span = Span::of(node, self.src);
+        if let Some(parent) = enclosing {
+            self.out[parent].nested.push(span);
+        }
+        self.out.push(Func {
+            name,
+            scope,
+            sig: self.options.snippet.then(|| signature(node, self.src)),
+            line: span.start.0,
+            end_line: span.end.0,
+            cc: 1,
+            span,
+            nested: Vec::new(),
+        });
+        (Some(display), Some(self.out.len() - 1))
+    }
 }
 
 /// Decision points contributed by this node alone.
